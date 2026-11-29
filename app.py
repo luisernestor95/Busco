@@ -12,12 +12,13 @@ from datetime import datetime, timedelta
 from flask import Flask, request, jsonify, session, render_template_string
 
 app = Flask(__name__)
-app.secret_key = os.environ.get("SECRET_KEY", "busco_secret_key_luisernesto95_v6_lowram")
+app.secret_key = os.environ.get("SECRET_KEY", "busco_secret_key_luisernesto95_v8_lowram")
 app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
 app.config["SESSION_COOKIE_HTTPONLY"] = True
 
-BASE_DIR = "/storage/emulated/0/Download" if os.path.exists("/storage/emulated/0/Download") else "."
-DB_NAME = os.path.join(BASE_DIR, "busco_v6.db")
+DEFAULT_BASE_DIR = "/storage/emulated/0/Download" if os.path.exists("/storage/emulated/0/Download") else "."
+DB_NAME = os.environ.get("DB_PATH") or os.path.join(DEFAULT_BASE_DIR, "busco_v8.db")
+os.makedirs(os.path.dirname(os.path.abspath(DB_NAME)), exist_ok=True)
 
 # ================= CONFIGURACIÓN IA (TECHDEV) =================
 AI_BASE_URL = os.environ.get("AI_BASE_URL", "https://gateway.techdev.cu/v1")
@@ -72,6 +73,25 @@ def get_db():
     return conn
 
 
+def purge_expired_stories(conn=None):
+    own_conn = False
+    if conn is None:
+        conn = get_db()
+        own_conn = True
+    try:
+        now_iso = datetime.utcnow().isoformat()
+        expired_ids = [r["id"] for r in conn.execute("SELECT id FROM stories WHERE expires_at <= ?", (now_iso,)).fetchall()]
+        if expired_ids:
+            placeholders = ",".join("?" for _ in expired_ids)
+            conn.execute(f"DELETE FROM story_views WHERE story_id IN ({placeholders})", expired_ids)
+            conn.execute(f"DELETE FROM story_reactions WHERE story_id IN ({placeholders})", expired_ids)
+            conn.execute(f"DELETE FROM stories WHERE id IN ({placeholders})", expired_ids)
+            conn.commit()
+    finally:
+        if own_conn:
+            conn.close()
+
+
 def init_db():
     conn = get_db()
     c = conn.cursor()
@@ -104,6 +124,14 @@ def init_db():
         likes INTEGER DEFAULT 0,
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
         FOREIGN KEY(user_id) REFERENCES users(id)
+    )''')
+
+    c.execute('''CREATE TABLE IF NOT EXISTS post_views (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        post_id INTEGER NOT NULL,
+        user_id INTEGER NOT NULL,
+        viewed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE(post_id, user_id)
     )''')
 
     c.execute('''CREATE TABLE IF NOT EXISTS saved_posts (
@@ -150,6 +178,23 @@ def init_db():
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
         expires_at TIMESTAMP NOT NULL,
         FOREIGN KEY(user_id) REFERENCES users(id)
+    )''')
+
+    c.execute('''CREATE TABLE IF NOT EXISTS story_views (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        story_id INTEGER NOT NULL,
+        user_id INTEGER NOT NULL,
+        viewed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE(story_id, user_id)
+    )''')
+
+    c.execute('''CREATE TABLE IF NOT EXISTS story_reactions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        story_id INTEGER NOT NULL,
+        user_id INTEGER NOT NULL,
+        reaction TEXT NOT NULL,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE(story_id, user_id)
     )''')
 
     c.execute('''CREATE TABLE IF NOT EXISTS friendships (
@@ -218,6 +263,7 @@ def init_db():
                      WHERE id = ?''',
                   ("ঔ𝕷𝖚𝖎𝖘 𝕰𝖗𝖓𝖊𝖘𝖙𝖔ツ", "Luisito1995*", existing_admin["id"]))
 
+    purge_expired_stories(conn)
     conn.commit()
     conn.close()
 
@@ -225,15 +271,16 @@ def init_db():
 init_db()
 
 
-def update_presence(user_id):
-    if not user_id:
-        return
-    conn = get_db()
-    try:
-        conn.execute("UPDATE users SET last_seen = ? WHERE id = ?", (datetime.utcnow().isoformat(), user_id))
-        conn.commit()
-    finally:
-        conn.close()
+def _story_cleaner_loop():
+    while True:
+        time.sleep(300)
+        try:
+            purge_expired_stories()
+        except Exception:
+            pass
+
+
+threading.Thread(target=_story_cleaner_loop, daemon=True).start()
 
 
 def pair_key(a, b):
@@ -262,32 +309,18 @@ def api_ai_assist():
         return jsonify({"ok": False, "error": "Escribe un texto o idea primero."}), 400
 
     if mode == "chatbot":
-        system_msg = (
-            "Eres TechDev, un asistente de inteligencia artificial amigable, simpático y servicial dentro de la red social Busco. "
-            "Responde en español de forma clara, cercana y útil."
-        )
+        system_msg = "Eres TechDev, un asistente de inteligencia artificial amigable, simpático y servicial dentro de la red social Busco. Responde en español de forma clara, cercana y útil."
     elif mode == "post":
-        system_msg = (
-            "Eres un asistente de red social en español. Mejora, ordena o redacta publicaciones cortas, "
-            "claras y naturales a partir de la idea del usuario. Devuelve solo el texto final listo para publicar."
-        )
+        system_msg = "Eres un asistente de red social en español. Mejora, ordena o redacta publicaciones cortas, claras y naturales a partir de la idea del usuario. Devuelve solo el texto final listo para publicar."
     elif mode == "chat":
-        system_msg = (
-            "Eres un asistente rápido dentro de un chat privado en español. Sugiere una respuesta breve, "
-            "natural y útil según el contexto o borrador del usuario. Devuelve solo el mensaje sugerido."
-        )
+        system_msg = "Eres un asistente rápido dentro de un chat privado en español. Sugiere una respuesta breve, natural y útil según el contexto o borrador del usuario. Devuelve solo el mensaje sugerido."
     elif mode == "search":
-        system_msg = (
-            "Eres un asistente de búsqueda en una red social y comunidad en español. A partir de la consulta del usuario, "
-            "devuelve una palabra clave o frase corta de búsqueda (máximo 3 palabras, sin comillas ni puntuación extra) "
-            "y si es útil una sugerencia breve."
-        )
+        system_msg = "Eres un asistente de búsqueda en una red social y comunidad en español. A partir de la consulta del usuario, devuelve una palabra clave o frase corta de búsqueda (máximo 3 palabras, sin comillas ni puntuación extra)."
     else:
         system_msg = "Eres TechDev, un asistente útil y conciso en español."
 
     result = ask_techdev_ai(prompt, system_prompt=system_msg)
-    status_code = 200 if result.get("ok") else 502
-    return jsonify(result), status_code
+    return jsonify(result), (200 if result.get("ok") else 502)
 
 
 @app.route("/api/register", methods=["POST"])
@@ -352,8 +385,7 @@ def login():
 
         if user["kicked_until"]:
             try:
-                k_dt = datetime.fromisoformat(user["kicked_until"])
-                if datetime.utcnow() < k_dt:
+                if datetime.utcnow() < datetime.fromisoformat(user["kicked_until"]):
                     return jsonify({"ok": False, "error": "Has sido expulsado temporalmente de la sesión."}), 403
             except Exception:
                 pass
@@ -411,6 +443,7 @@ def get_state():
 
         now_iso = datetime.utcnow().isoformat()
         conn.execute("UPDATE users SET last_seen = ? WHERE id = ?", (now_iso, uid))
+        purge_expired_stories(conn)
         conn.commit()
 
         me = dict(me_row)
@@ -445,18 +478,42 @@ def get_state():
                 u["request_id"] = fr["id"]
             other_users.append(u)
 
-        conn.execute("DELETE FROM stories WHERE expires_at <= ?", (now_iso,))
-        conn.commit()
         stories_rows = conn.execute('''SELECT s.*, u.full_name, u.username, u.role, u.avatar
                                        FROM stories s JOIN users u ON s.user_id = u.id
                                        WHERE u.banned = 0
                                        ORDER BY s.created_at DESC''').fetchall()
-        stories = [dict(r) for r in stories_rows]
+
+        viewers_rows = conn.execute('''SELECT sv.story_id, sv.user_id, sv.viewed_at,
+                                              u.full_name, u.username, u.avatar, u.role
+                                       FROM story_views sv
+                                       JOIN users u ON sv.user_id = u.id
+                                       JOIN stories s ON sv.story_id = s.id
+                                       WHERE u.banned = 0 AND sv.user_id != s.user_id
+                                       ORDER BY sv.viewed_at DESC''').fetchall()
+        viewers_by_story = {}
+        for vr in viewers_rows:
+            viewers_by_story.setdefault(vr["story_id"], []).append(dict(vr))
+
+        s_rx_map = {}
+        for sr in conn.execute("SELECT story_id, reaction, COUNT(*) as cnt FROM story_reactions GROUP BY story_id, reaction").fetchall():
+            s_rx_map.setdefault(sr["story_id"], {})[sr["reaction"]] = sr["cnt"]
+        my_s_rx_map = {r["story_id"]: r["reaction"] for r in conn.execute("SELECT story_id, reaction FROM story_reactions WHERE user_id = ?", (uid,)).fetchall()}
+
+        stories = []
+        for r in stories_rows:
+            sd = dict(r)
+            v_list = viewers_by_story.get(sd["id"], [])
+            sd["viewers"] = v_list
+            sd["views_count"] = len(v_list)
+            sd["reactions"] = s_rx_map.get(sd["id"], {})
+            sd["my_reaction"] = my_s_rx_map.get(sd["id"], "")
+            stories.append(sd)
 
         posts_rows = conn.execute('''SELECT p.*, u.full_name, u.username, u.role, u.avatar, u.province, u.municipality, u.last_seen
                                      FROM posts p JOIN users u ON p.user_id = u.id
                                      WHERE u.banned = 0
                                      ORDER BY p.created_at DESC''').fetchall()
+        p_views_map = {r["post_id"]: r["cnt"] for r in conn.execute("SELECT post_id, COUNT(*) as cnt FROM post_views GROUP BY post_id").fetchall()}
 
         all_comments = conn.execute('''SELECT c.*, u.full_name, u.username, u.role, u.avatar,
                                               p.content as post_content, pu.username as post_author
@@ -503,7 +560,6 @@ def get_state():
         ''', (uid,)).fetchall()
         mention_notifs = [dict(mr) for mr in mention_rows]
 
-        # Solo conversaciones activas (que aún tienen mensajes en la tabla messages)
         incoming_msgs_rows = conn.execute('''
             SELECT m.id, m.sender_id, m.receiver_id, m.body, m.image_thumb, m.created_at,
                    u.username as sender_username, u.full_name as sender_name, u.avatar as sender_avatar
@@ -531,6 +587,7 @@ def get_state():
         for r in posts_rows:
             p = dict(r)
             p["is_online"] = (p["last_seen"] or "") >= cutoff
+            p["views_count"] = p_views_map.get(p["id"], 0)
             p["comments"] = comments_by_post.get(p["id"], [])
             p["reactions"] = reactions_by_post.get(p["id"], {})
             p["my_reaction"] = my_reactions.get(p["id"], "")
@@ -554,22 +611,125 @@ def get_state():
         conn.close()
 
 
+@app.route("/api/posts/<int:post_id>/view", methods=["POST"])
+def view_post(post_id):
+    uid = session.get("user_id")
+    if not uid:
+        return jsonify({"ok": False}), 401
+    conn = get_db()
+    try:
+        conn.execute("INSERT OR IGNORE INTO post_views (post_id, user_id) VALUES (?, ?)", (post_id, uid))
+        conn.commit()
+        cnt = conn.execute("SELECT COUNT(*) as c FROM post_views WHERE post_id = ?", (post_id,)).fetchone()["c"]
+        return jsonify({"ok": True, "views_count": cnt})
+    finally:
+        conn.close()
+
+
+@app.route("/api/stories/<int:story_id>/view", methods=["POST"])
+def view_story(story_id):
+    uid = session.get("user_id")
+    if not uid:
+        return jsonify({"ok": False}), 401
+    conn = get_db()
+    try:
+        purge_expired_stories(conn)
+        st = conn.execute("SELECT id, user_id FROM stories WHERE id = ?", (story_id,)).fetchone()
+        if not st:
+            return jsonify({"ok": False, "expired": True}), 404
+        if st["user_id"] != uid:
+            conn.execute('''INSERT INTO story_views (story_id, user_id, viewed_at)
+                            VALUES (?, ?, ?)
+                            ON CONFLICT(story_id, user_id) DO UPDATE SET viewed_at = excluded.viewed_at''',
+                         (story_id, uid, datetime.utcnow().isoformat()))
+            conn.commit()
+        cnt = conn.execute('''SELECT COUNT(*) as c FROM story_views
+                            WHERE story_id = ? AND user_id != ?''', (story_id, st["user_id"])).fetchone()["c"]
+        return jsonify({"ok": True, "views_count": cnt})
+    finally:
+        conn.close()
+
+
+@app.route("/api/stories/<int:story_id>/react", methods=["POST"])
+def react_story(story_id):
+    uid = session.get("user_id")
+    if not uid:
+        return jsonify({"ok": False}), 401
+    reaction = (request.json or {}).get("reaction", "love")
+    conn = get_db()
+    try:
+        purge_expired_stories(conn)
+        st = conn.execute("SELECT id FROM stories WHERE id = ?", (story_id,)).fetchone()
+        if not st:
+            return jsonify({"ok": False, "expired": True}), 404
+        existing = conn.execute("SELECT id, reaction FROM story_reactions WHERE story_id = ? AND user_id = ?",
+                                (story_id, uid)).fetchone()
+        if existing and existing["reaction"] == reaction:
+            conn.execute("DELETE FROM story_reactions WHERE id = ?", (existing["id"],))
+        elif existing:
+            conn.execute("UPDATE story_reactions SET reaction = ? WHERE id = ?", (reaction, existing["id"]))
+        else:
+            conn.execute("INSERT INTO story_reactions (story_id, user_id, reaction) VALUES (?, ?, ?)",
+                         (story_id, uid, reaction))
+        conn.commit()
+        return jsonify({"ok": True})
+    finally:
+        conn.close()
+
+
+@app.route("/api/stories", methods=["POST"])
+def create_story():
+    uid = session.get("user_id")
+    if not uid:
+        return jsonify({"ok": False}), 401
+    data = request.json or {}
+    text_c = (data.get("text_content") or "").strip()
+    img_d = data.get("image_data") or ""
+    if not text_c and not img_d:
+        return jsonify({"ok": False, "error": "Escribe algo o elige una foto para tu estado."}), 400
+    now = datetime.utcnow()
+    expires = now + timedelta(hours=24)
+    conn = get_db()
+    try:
+        purge_expired_stories(conn)
+        conn.execute('''INSERT INTO stories (user_id, text_content, image_data, created_at, expires_at)
+                        VALUES (?, ?, ?, ?, ?)''',
+                     (uid, text_c, img_d, now.isoformat(), expires.isoformat()))
+        conn.commit()
+        return jsonify({"ok": True})
+    finally:
+        conn.close()
+
+
+@app.route("/api/stories/<int:story_id>", methods=["DELETE"])
+def delete_story(story_id):
+    uid = session.get("user_id")
+    if not uid:
+        return jsonify({"ok": False}), 401
+    conn = get_db()
+    try:
+        conn.execute("DELETE FROM story_views WHERE story_id = ?", (story_id,))
+        conn.execute("DELETE FROM story_reactions WHERE story_id = ?", (story_id,))
+        conn.execute("DELETE FROM stories WHERE id = ? AND user_id = ?", (story_id, uid))
+        conn.commit()
+        return jsonify({"ok": True})
+    finally:
+        conn.close()
+
+
 @app.route("/api/users/<int:target_id>/role", methods=["POST"])
 def set_user_role(target_id):
     uid = session.get("user_id")
     if not uid:
         return jsonify({"ok": False, "error": "No autenticado."}), 401
-
     conn = get_db()
     try:
         me = conn.execute("SELECT role FROM users WHERE id = ?", (uid,)).fetchone()
         if not me or me["role"] != "Administrador":
             return jsonify({"ok": False, "error": "Solo el Administrador puede asignar rangos."}), 403
-
         new_role = (request.json or {}).get("role", "Usuario")
         if new_role not in ["Colaborador", "Usuario"]:
             return jsonify({"ok": False, "error": "Rango no válido."}), 400
-
         conn.execute("UPDATE users SET role = ? WHERE id = ? AND role != 'Administrador'", (new_role, target_id))
         conn.commit()
         return jsonify({"ok": True})
@@ -587,7 +747,6 @@ def admin_user_action():
         me = conn.execute("SELECT role FROM users WHERE id = ?", (uid,)).fetchone()
         if not me or me["role"] != "Administrador":
             return jsonify({"ok": False, "error": "Acceso denegado."}), 403
-
         data = request.json or {}
         target_id = data.get("target_id")
         action = data.get("action")
@@ -628,9 +787,9 @@ def admin_delete_post(post_id):
         me = conn.execute("SELECT role FROM users WHERE id = ?", (uid,)).fetchone()
         if not me or me["role"] != "Administrador":
             return jsonify({"ok": False, "error": "Acceso denegado."}), 403
-
         conn.execute("DELETE FROM comments WHERE post_id = ?", (post_id,))
         conn.execute("DELETE FROM post_reactions WHERE post_id = ?", (post_id,))
+        conn.execute("DELETE FROM post_views WHERE post_id = ?", (post_id,))
         conn.execute("DELETE FROM saved_posts WHERE post_id = ?", (post_id,))
         conn.execute("DELETE FROM reports WHERE post_id = ?", (post_id,))
         conn.execute("DELETE FROM posts WHERE id = ?", (post_id,))
@@ -783,15 +942,12 @@ def create_post():
     content = (data.get("content") or "").strip()
     image_thumb = data.get("image_thumb") or ""
     shared_from = (data.get("shared_from") or "").strip()
-
     if not content and not image_thumb and not shared_from:
         return jsonify({"ok": False, "error": "Escribe algo o adjunta una foto."}), 400
-
     conn = get_db()
     try:
         conn.execute('''INSERT INTO posts (user_id, content, image_thumb, shared_from, likes)
-                        VALUES (?, ?, ?, ?, 0)''',
-                     (uid, content, image_thumb, shared_from))
+                        VALUES (?, ?, ?, ?, 0)''', (uid, content, image_thumb, shared_from))
         conn.commit()
         return jsonify({"ok": True})
     finally:
@@ -812,8 +968,7 @@ def repost_post(post_id):
             return jsonify({"ok": False, "error": "Publicación no encontrada."}), 404
         tag = f"@{orig['author_username']}"
         conn.execute('''INSERT INTO posts (user_id, content, image_thumb, shared_from, likes)
-                        VALUES (?, ?, ?, ?, 0)''',
-                     (uid, orig["content"] or "", orig["image_thumb"] or "", tag))
+                        VALUES (?, ?, ?, ?, 0)''', (uid, orig["content"] or "", orig["image_thumb"] or "", tag))
         conn.commit()
         return jsonify({"ok": True})
     finally:
@@ -837,7 +992,6 @@ def react_post(post_id):
         else:
             conn.execute("INSERT INTO post_reactions (post_id, user_id, reaction) VALUES (?, ?, ?)",
                          (post_id, uid, reaction))
-
         total = conn.execute("SELECT COUNT(*) as c FROM post_reactions WHERE post_id = ?", (post_id,)).fetchone()["c"]
         conn.execute("UPDATE posts SET likes = ? WHERE id = ?", (total, post_id))
         conn.commit()
@@ -856,7 +1010,6 @@ def comment_post(post_id):
     parent_id = data.get("parent_id")
     if not body:
         return jsonify({"ok": False, "error": "El comentario no puede estar vacío."}), 400
-
     conn = get_db()
     try:
         conn.execute('''INSERT INTO comments (post_id, user_id, parent_id, body)
@@ -866,42 +1019,7 @@ def comment_post(post_id):
             row = conn.execute("SELECT id FROM users WHERE LOWER(username) = ?", (uname.lower(),)).fetchone()
             if row and row["id"] != uid:
                 conn.execute('''INSERT INTO notifications (user_id, actor_id, kind, post_id, body)
-                                VALUES (?, ?, 'mention', ?, ?)''',
-                             (row["id"], uid, post_id, body[:120]))
-        conn.commit()
-        return jsonify({"ok": True})
-    finally:
-        conn.close()
-
-
-@app.route("/api/stories", methods=["POST"])
-def create_story():
-    uid = session.get("user_id")
-    if not uid:
-        return jsonify({"ok": False}), 401
-    data = request.json or {}
-    now = datetime.utcnow()
-    expires = now + timedelta(hours=24)
-    conn = get_db()
-    try:
-        conn.execute('''INSERT INTO stories (user_id, text_content, image_data, created_at, expires_at)
-                        VALUES (?, ?, ?, ?, ?)''',
-                     (uid, (data.get("text_content") or "").strip(), data.get("image_data") or "",
-                      now.isoformat(), expires.isoformat()))
-        conn.commit()
-        return jsonify({"ok": True})
-    finally:
-        conn.close()
-
-
-@app.route("/api/stories/<int:story_id>", methods=["DELETE"])
-def delete_story(story_id):
-    uid = session.get("user_id")
-    if not uid:
-        return jsonify({"ok": False}), 401
-    conn = get_db()
-    try:
-        conn.execute("DELETE FROM stories WHERE id = ? AND user_id = ?", (story_id, uid))
+                                VALUES (?, ?, 'mention', ?, ?)''', (row["id"], uid, post_id, body[:120]))
         conn.commit()
         return jsonify({"ok": True})
     finally:
@@ -1280,9 +1398,9 @@ HTML_TEMPLATE = r"""
         }
         .action-btn:hover { color: #ffd700; }
         .action-btn.liked { color: #ff4d6d; }
-        .action-btn .act-ico { width: 22px; height: 22px; display: inline-flex; }
+        .action-btn .act-ico { width: 20px; height: 20px; display: inline-flex; }
         .action-btn .act-ico svg { width: 100%; height: 100%; }
-        .action-count { font-size: 0.76rem; color: #9ca3af; min-width: 10px; }
+        .action-count { font-size: 0.75rem; color: #9ca3af; min-width: 10px; }
 
         .share-sheet-backdrop {
             display: none; position: fixed; inset: 0; background: rgba(0, 0, 0, 0.72);
@@ -1399,26 +1517,53 @@ HTML_TEMPLATE = r"""
         #home-top-extras { display: none; }
         #home-top-extras.visible { display: block; }
 
-        .stories-row { display: flex; gap: 13px; overflow-x: auto; padding: 12px 16px; scrollbar-width: none; border-bottom: 1px solid rgba(255,255,255,0.07); }
+        /* ================= ESTADOS MÓVILES CON ÍCONOS VECTORIALES ================= */
+        .stories-row { display: flex; gap: 13px; overflow-x: auto; padding: 12px 14px; scrollbar-width: none; border-bottom: 1px solid rgba(255,255,255,0.07); align-items: flex-start; }
         .stories-row::-webkit-scrollbar { display: none; }
-        .story-circle-item { display: flex; flex-direction: column; align-items: center; min-width: 68px; position: relative; cursor: pointer; flex-shrink: 0; }
+        .story-circle-item { display: flex; flex-direction: column; align-items: center; width: 68px; position: relative; cursor: pointer; flex-shrink: 0; }
         .story-ring-wrap {
-            position: relative; width: 60px; height: 60px; border-radius: 50%; padding: 2.5px;
-            background: linear-gradient(135deg, #22c55e, #eab308, #ff5e7e);
+            position: relative; width: 62px; height: 62px; border-radius: 50%; padding: 2.5px;
+            background: linear-gradient(135deg, #f59e0b, #ea580c, #ffd700);
             display: flex; align-items: center; justify-content: center;
         }
+        .story-ring-wrap.mine-ring { background: rgba(255,255,255,0.14); padding: 0; }
         .story-ring-inner {
             width: 100%; height: 100%; border-radius: 50%; overflow: hidden;
             background: var(--card-dark); display: flex; align-items: center; justify-content: center;
-            font-weight: 700; color: #ffd700; font-size: 0.78rem;
+            font-weight: 700; color: #ffd700; font-size: 0.78rem; text-align: center;
         }
         .story-ring-inner img { width: 100%; height: 100%; object-fit: cover; }
-        .story-delete-btn {
-            position: absolute; top: -3px; right: 1px; width: 19px; height: 19px;
-            border-radius: 50%; background: #dc2626; color: #fff; border: 1.5px solid #000;
-            font-size: 0.68rem; font-weight: 800; display: flex; align-items: center; justify-content: center; z-index: 12;
+        .story-plus-badge {
+            position: absolute; bottom: -1px; right: -1px; width: 22px; height: 22px;
+            border-radius: 50%; background: #ffffff; color: #111827; border: 2px solid var(--bg-black);
+            display: flex; align-items: center; justify-content: center; z-index: 12; cursor: pointer;
         }
-        .story-label { font-size: 0.7rem; color: var(--text-muted); margin-top: 5px; max-width: 68px; text-align: center; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+        .story-sub-badge {
+            position: absolute; bottom: -1px; right: -1px; width: 22px; height: 22px;
+            border-radius: 50%; background: #e5e7eb; color: #111827; border: 2px solid var(--bg-black);
+            display: flex; align-items: center; justify-content: center; z-index: 11;
+        }
+        .story-delete-btn {
+            position: absolute; top: -3px; left: -1px; width: 20px; height: 20px;
+            border-radius: 50%; background: #dc2626; color: #fff; border: 1.5px solid #000;
+            display: flex; align-items: center; justify-content: center; z-index: 13; cursor: pointer;
+        }
+        .story-label { font-size: 0.72rem; color: var(--text-main); margin-top: 6px; max-width: 68px; text-align: center; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+        .story-viewer-box { width: 100%; max-width: 420px; max-height: 88vh; overflow-y: auto; }
+        .story-stats-bar {
+            display: flex; align-items: center; justify-content: space-between;
+            padding: 9px 12px; border-radius: 12px; background: var(--surface-soft);
+            margin-bottom: 10px; font-size: 0.8rem; color: var(--text-main);
+        }
+        .story-stat-item { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; }
+        .story-viewers-box {
+            margin-top: 12px; padding-top: 10px; border-top: 1px solid rgba(255,255,255,0.09);
+        }
+        .story-viewer-row {
+            display: flex; align-items: center; justify-content: space-between; gap: 10px;
+            padding: 7px 8px; border-radius: 10px; background: var(--surface-soft); margin-bottom: 6px;
+        }
 
         .online-strip { display: flex; gap: 12px; overflow-x: auto; padding: 9px 16px; border-bottom: 1px solid rgba(255,255,255,0.06); scrollbar-width: none; }
         .online-strip::-webkit-scrollbar { display: none; }
@@ -1459,11 +1604,10 @@ HTML_TEMPLATE = r"""
         .seg-btn { flex: 1; padding: 8px; border: none; border-radius: 10px; background: transparent; color: var(--text-muted); font-weight: 600; font-size: 0.82rem; cursor: pointer; }
         .seg-btn.active { background: rgba(255,255,255,0.14); color: var(--text-main); }
 
-        .reaction-bar { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; padding-top: 10px; border-top: 1px solid rgba(255,255,255,0.07); align-items: center; }
         .react-chip {
             background: var(--surface-soft); border: 1px solid rgba(255,255,255,0.12);
             color: var(--text-main); border-radius: 999px; padding: 5px 10px; font-size: 0.75rem;
-            cursor: pointer; display: inline-flex; align-items: center; gap: 4px;
+            cursor: pointer; display: inline-flex; align-items: center; gap: 5px;
         }
 
         .comments-panel { margin-top: 10px; padding-top: 10px; border-top: 1px solid rgba(255,255,255,0.07); }
@@ -1471,7 +1615,7 @@ HTML_TEMPLATE = r"""
         .comment-reply { margin-left: 18px; border-left: 2px solid #d4af37; }
 
         .modal-overlay {
-            display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.9);
+            display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.88);
             z-index: 650; align-items: center; justify-content: center; padding: 14px; overflow-y: auto;
         }
         .crop-stage {
@@ -1909,6 +2053,34 @@ HTML_TEMPLATE = r"""
         </nav>
     </div>
 
+    <!-- ================= MODAL CREAR ESTADO (24H) ================= -->
+    <div id="create-story-modal" class="modal-overlay" onclick="if(event.target===this) goBackNav()">
+        <div class="card-box" style="width:100%; max-width:390px;">
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
+                <h3 style="color:#ffd700; font-size:1rem;">Nuevo Estado (24h)</h3>
+                <button type="button" class="circle-icon-btn" onclick="goBackNav()">
+                    <span class="ico-svg" style="width:14px;height:14px;"><svg viewBox="0 0 24 24" fill="none"><path d="M6 6L18 18M18 6L6 18" stroke="#ff5e7e" stroke-width="2.4" stroke-linecap="round"/></svg></span>
+                </button>
+            </div>
+            <textarea id="story-text-input" class="pill-input no-left" style="border-radius:14px; min-height:70px; margin-bottom:10px;" placeholder="Escribe un estado rápido..."></textarea>
+            <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:10px;">
+                <label class="gold-btn" style="cursor:pointer;">
+                    <span class="ico-svg" style="width:15px;height:15px;"><svg viewBox="0 0 24 24" fill="none"><rect x="3" y="5" width="18" height="14" rx="2.5" stroke="#ffd700" stroke-width="2"/><circle cx="8.5" cy="10" r="1.5" fill="#ffd700"/><path d="M5 17L10 12L13.5 15.5L16.5 12.5L19 15" stroke="#38bdf8" stroke-width="1.8" stroke-linecap="round"/></svg></span>
+                    <span>Foto de estado</span>
+                    <input type="file" id="story-photo-input" accept="image/*" style="display:none;" onchange="handleStoryPhoto(event)">
+                </label>
+                <span id="story-photo-status" style="font-size:0.74rem; color:var(--text-muted);">Sin foto</span>
+            </div>
+            <img id="story-photo-preview" src="" style="display:none; width:100%; max-height:170px; object-fit:cover; border-radius:12px; margin-bottom:10px;">
+            <button type="button" class="gold-btn" style="width:100%;" onclick="publishStory()">Publicar Estado</button>
+        </div>
+    </div>
+
+    <!-- ================= MODAL VER ESTADO (VISTAS + QUIÉN LO VIO + REACCIONES + ELIMINAR) ================= -->
+    <div id="view-story-modal" class="modal-overlay" onclick="if(event.target===this) goBackNav()">
+        <div class="card-box story-viewer-box" id="story-viewer-card"></div>
+    </div>
+
     <!-- ================= BOTÓN FLOTANTE Y VENTANA TECHDEV IA ================= -->
     <div id="techdev-fab-wrap">
         <button type="button" class="techdev-hide-chip" onclick="hideTechDevBot(event)" title="Ocultar botón TechDev">✕</button>
@@ -1936,13 +2108,12 @@ HTML_TEMPLATE = r"""
     </div>
 
     <button type="button" id="techdev-restore-chip" onclick="restoreTechDevBot()" title="Mostrar TechDev IA">
-        <span>🤖 TechDev</span>
+        <span>TechDev</span>
     </button>
 
     <div id="techdev-chat-window">
         <div class="techdev-win-header">
             <div style="display:flex; align-items:center; gap:8px;">
-                <span style="font-size:1.1rem;">🤖</span>
                 <div>
                     <div style="font-weight:800; font-size:0.88rem; color:#7dd3fc;">TechDev</div>
                     <div style="font-size:0.68rem; color:#9ca3af;">Asistente IA • Toca fuera para ocultar</div>
@@ -1951,7 +2122,7 @@ HTML_TEMPLATE = r"""
             <button type="button" class="circle-icon-btn" style="width:28px; height:28px;" onclick="goBackNav()" title="Cerrar chat">✕</button>
         </div>
         <div class="techdev-win-msgs" id="techdev-msgs">
-            <div class="td-msg td-msg-bot">¡Hola! Soy <b>TechDev</b> 🤖✨ ¿En qué te ayudo hoy?</div>
+            <div class="td-msg td-msg-bot">Hola, soy <b>TechDev</b>. ¿En qué te ayudo hoy?</div>
         </div>
         <div class="techdev-win-input-bar">
             <input type="text" id="techdev-input" class="pill-input no-left" style="padding:8px 12px; font-size:0.8rem; margin:0; flex:1;" placeholder="Pregúntale a TechDev..." onkeypress="if(event.key==='Enter') sendTechDevMessage()">
@@ -2005,7 +2176,7 @@ HTML_TEMPLATE = r"""
         </div>
     </div>
 
-    <div id="crop-modal" class="modal-overlay">
+    <div id="crop-modal" class="modal-overlay" onclick="if(event.target===this) goBackNav()">
         <div class="card-box" style="width:100%; max-width:400px;">
             <h3 id="crop-title" style="margin-bottom:8px; color:#ffd700;">Ajustar Imagen</h3>
             <p style="font-size:0.76rem; color:var(--text-muted); margin-bottom:8px;">Arrastra la imagen o usa el zoom para elegir la parte visible.</p>
@@ -2021,7 +2192,7 @@ HTML_TEMPLATE = r"""
         </div>
     </div>
 
-    <div id="search-modal" class="modal-overlay">
+    <div id="search-modal" class="modal-overlay" onclick="if(event.target===this) goBackNav()">
         <div class="card-box" style="width:100%; max-width:420px; max-height:84vh; overflow-y:auto;">
             <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
                 <h3 style="color:#ffd700;">Buscar</h3>
@@ -2040,7 +2211,7 @@ HTML_TEMPLATE = r"""
         </div>
     </div>
 
-    <div id="tray-modal" class="modal-overlay">
+    <div id="tray-modal" class="modal-overlay" onclick="if(event.target===this) goBackNav()">
         <div class="card-box" style="width:100%; max-width:420px; max-height:82vh; overflow-y:auto;">
             <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
                 <h3 id="tray-title" style="color:#ffd700; flex:1; margin:0;">Actividad</h3>
@@ -2064,7 +2235,7 @@ HTML_TEMPLATE = r"""
         <input type="text" class="msg-search-bar" id="msg-search-input" placeholder="Buscar conversaciones" oninput="filterMsgInbox()">
     </div>
 
-    <div id="user-profile-modal" class="modal-overlay user-profile-modal">
+    <div id="user-profile-modal" class="modal-overlay user-profile-modal" onclick="if(event.target===this) goBackNav()">
         <div style="width:100%; max-width:420px; position:relative;">
             <button type="button" class="circle-icon-btn" style="position:absolute; top:10px; left:10px; z-index:5; background:rgba(0,0,0,0.55);" onclick="goBackNav()">
                 <span class="ico-svg" style="width:15px;height:15px;"><svg viewBox="0 0 24 24" fill="none"><path d="M15 18L9 12L15 6" stroke="#fff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
@@ -2104,6 +2275,12 @@ HTML_TEMPLATE = r"""
         const EYE_OPEN_SVG = `<svg viewBox="0 0 24 24" width="18" height="18" fill="none"><path d="M2.5 12C4.6 7.8 8 5.5 12 5.5C16 5.5 19.4 7.8 21.5 12C19.4 16.2 16 18.5 12 18.5C8 18.5 4.6 16.2 2.5 12Z" stroke="#ffd700" stroke-width="2"/><circle cx="12" cy="12" r="3" fill="#ffd700"/></svg>`;
         const EYE_CLOSED_SVG = `<svg viewBox="0 0 24 24" width="18" height="18" fill="none"><path d="M3 3L21 21M10.6 6.1C11 6 11.5 6 12 6C16 6 19.4 8.2 21.5 12C20.6 13.7 19.5 15.1 18.1 16.1M6.4 8.5C4.8 9.6 3.5 11.1 2.5 12.8C4.6 16.6 8 18.8 12 18.8C13.6 18.8 15.1 18.4 16.4 17.7" stroke="#ffd700" stroke-width="2" stroke-linecap="round"/></svg>`;
 
+        const SVG_EYE_REAL = `<svg viewBox="0 0 24 24" fill="none"><path d="M2.5 12C4.6 7.8 8 5.5 12 5.5C16 5.5 19.4 7.8 21.5 12C19.4 16.2 16 18.5 12 18.5C8 18.5 4.6 16.2 2.5 12Z" stroke="#38bdf8" stroke-width="1.9"/><circle cx="12" cy="12" r="2.8" fill="#ffd700"/></svg>`;
+        const SVG_REACTION_COUNTER = `<svg viewBox="0 0 24 24" fill="none"><path d="M12 20.5C12 20.5 3.5 14.8 3.5 8.8C3.5 6.1 5.7 4 8.3 4C10 4 11.4 4.8 12 6C12.6 4.8 14 4 15.7 4C18.3 4 20.5 6.1 20.5 8.8C20.5 14.8 12 20.5 12 20.5Z" fill="url(#heartGrad)"/></svg>`;
+        const SVG_TRASH_REAL = `<svg viewBox="0 0 24 24" fill="none"><path d="M4 7H20M9 7V5C9 4.4 9.4 4 10 4H14C14.6 4 15 4.4 15 5V7M6 7L7 19C7 20.1 7.9 21 9 21H15C16.1 21 17 20.1 17 19L18 7" stroke="#fca5a5" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+        const SVG_PLUS_REAL = `<svg viewBox="0 0 24 24" fill="none"><path d="M12 5V19M5 12H19" stroke="#111827" stroke-width="2.5" stroke-linecap="round"/></svg>`;
+        const SVG_CLOCK_24H = `<svg viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="8.5" stroke="#ffd700" stroke-width="1.9"/><path d="M12 7.5V12L15.2 13.8" stroke="#38bdf8" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+
         const ICON_BLUE_VERIFIED = `<svg viewBox="0 0 24 24" width="18" height="18"><path d="M12 1.8L14.2 3.2L16.9 2.9L17.6 5.5L20.2 6.6L19.5 9.3L21.2 11.5L19.5 13.7L20.2 16.4L17.6 17.5L16.9 20.1L14.2 19.8L12 21.2L9.8 19.8L7.1 20.1L6.4 17.5L3.8 16.4L4.5 13.7L2.8 11.5L4.5 9.3L3.8 6.6L6.4 5.5L7.1 2.9L9.8 3.2L12 1.8Z" fill="#3b82f6" stroke="#60a5fa" stroke-width="0.7"/><path d="M8 12.1L10.6 14.7L16.2 9.1" stroke="#ffffff" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>`;
         const ICON_GOLD_CROWN = `<svg viewBox="0 0 28 24" width="22" height="19" fill="none">
             <path d="M4.5 17.5C8.5 19.3 19.5 19.3 23.5 17.5V20.2C19.5 21.8 8.5 21.8 4.5 20.2V17.5Z" fill="url(#velvetBase)"/>
@@ -2141,65 +2318,55 @@ HTML_TEMPLATE = r"""
             star: { label: "Top", svg: `<svg viewBox="0 0 24 24" width="16" height="16" fill="none"><path d="M12 3L14.8 8.7L21 9.6L16.5 14L17.6 20.2L12 17.2L6.4 20.2L7.5 14L3 9.6L9.2 8.7L12 3Z" fill="url(#goldGrad)"/></svg>` }
         };
 
-        // ================= SOPORTE BOTÓN ATRÁS / GESTOS DEL TELÉFONO =================
         let navStack = ["feed"];
-        let ignorePopstate = false;
-
         function pushNavState(entry) {
             navStack.push(entry);
             try { history.pushState({ buscoNav: entry, idx: navStack.length }, ""); } catch (e) {}
         }
-
         function goBackNav() {
-            if (window.history && history.length > 1) {
-                history.back();
-            } else {
-                handlePopstateInternal();
-            }
+            if (window.history && history.length > 1) history.back();
+            else handlePopstateInternal();
         }
-
         function closeTopOverlayOrDrawer() {
             if (document.getElementById("share-sheet-backdrop").classList.contains("open")) {
-                document.getElementById("share-sheet-backdrop").classList.remove("open");
-                return true;
+                document.getElementById("share-sheet-backdrop").classList.remove("open"); return true;
+            }
+            if (document.getElementById("create-story-modal").style.display === "flex") {
+                document.getElementById("create-story-modal").style.display = "none"; return true;
+            }
+            if (document.getElementById("view-story-modal").style.display === "flex") {
+                activeStoryId = null;
+                document.getElementById("view-story-modal").style.display = "none"; return true;
             }
             if (document.getElementById("crop-modal").style.display === "flex") {
-                document.getElementById("crop-modal").style.display = "none";
-                return true;
+                document.getElementById("crop-modal").style.display = "none"; return true;
             }
             if (document.getElementById("search-modal").style.display === "flex") {
-                document.getElementById("search-modal").style.display = "none";
-                return true;
+                document.getElementById("search-modal").style.display = "none"; return true;
             }
             if (document.getElementById("tray-modal").style.display === "flex") {
-                document.getElementById("tray-modal").style.display = "none";
-                return true;
+                document.getElementById("tray-modal").style.display = "none"; return true;
             }
             if (document.getElementById("user-profile-modal").style.display === "flex") {
-                document.getElementById("user-profile-modal").style.display = "none";
-                return true;
+                activeProfileUserId = null;
+                document.getElementById("user-profile-modal").style.display = "none"; return true;
             }
             if (document.getElementById("chat-modal").style.display === "flex") {
                 activeChatUserId = null;
-                document.getElementById("chat-modal").style.display = "none";
-                return true;
+                document.getElementById("chat-modal").style.display = "none"; return true;
             }
             if (document.getElementById("messages-inbox").classList.contains("open")) {
-                document.getElementById("messages-inbox").classList.remove("open");
-                return true;
+                document.getElementById("messages-inbox").classList.remove("open"); return true;
             }
             if (document.getElementById("techdev-chat-window").classList.contains("open")) {
-                document.getElementById("techdev-chat-window").classList.remove("open");
-                return true;
+                document.getElementById("techdev-chat-window").classList.remove("open"); return true;
             }
             if (document.getElementById("drawer-panel").classList.contains("open")) {
                 document.getElementById("drawer-backdrop").style.display = "none";
-                document.getElementById("drawer-panel").classList.remove("open");
-                return true;
+                document.getElementById("drawer-panel").classList.remove("open"); return true;
             }
             return false;
         }
-
         function handlePopstateInternal() {
             if (closeTopOverlayOrDrawer()) return;
             if (navStack.length > 1) {
@@ -2211,12 +2378,7 @@ HTML_TEMPLATE = r"""
                 switchTab(tabName, idx >= 0 ? tabs[idx] : null, false);
             }
         }
-
-        window.addEventListener("popstate", () => {
-            if (ignorePopstate) { ignorePopstate = false; return; }
-            handlePopstateInternal();
-        });
-
+        window.addEventListener("popstate", () => handlePopstateInternal());
         try { history.replaceState({ buscoNav: "tab:feed", idx: 1 }, ""); } catch (e) {}
 
         function playRealtimeSound(type) {
@@ -2226,21 +2388,17 @@ HTML_TEMPLATE = r"""
                 const ctx = new AudioCtx();
                 const osc = ctx.createOscillator();
                 const gain = ctx.createGain();
-                osc.connect(gain);
-                gain.connect(ctx.destination);
+                osc.connect(gain); gain.connect(ctx.destination);
                 if (type === "login") {
-                    osc.type = "triangle";
-                    osc.frequency.setValueAtTime(523.25, ctx.currentTime);
+                    osc.type = "triangle"; osc.frequency.setValueAtTime(523.25, ctx.currentTime);
                     osc.frequency.exponentialRampToValueAtTime(783.99, ctx.currentTime + 0.18);
                 } else {
-                    osc.type = "sine";
-                    osc.frequency.setValueAtTime(659.25, ctx.currentTime);
+                    osc.type = "sine"; osc.frequency.setValueAtTime(659.25, ctx.currentTime);
                     osc.frequency.exponentialRampToValueAtTime(880, ctx.currentTime + 0.14);
                 }
                 gain.gain.setValueAtTime(0.12, ctx.currentTime);
                 gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.22);
-                osc.start();
-                osc.stop(ctx.currentTime + 0.23);
+                osc.start(); osc.stop(ctx.currentTime + 0.23);
             } catch (e) {}
         }
 
@@ -2253,8 +2411,7 @@ HTML_TEMPLATE = r"""
             b.innerHTML = `${REAL_EMOJIS[k].svg}<span>${REAL_EMOJIS[k].label}</span>`;
             b.onclick = () => {
                 const inp = document.getElementById("chat-input");
-                inp.value = (inp.value + " :" + k + ":").trim();
-                inp.focus();
+                inp.value = (inp.value + " :" + k + ":").trim(); inp.focus();
             };
             emojiStripEl.appendChild(b);
         });
@@ -2314,7 +2471,6 @@ HTML_TEMPLATE = r"""
         cropStageEl.addEventListener("pointerdown", (e) => { cropDragging = true; cropStartX = e.clientX - cropOffsetX; cropStartY = e.clientY - cropOffsetY; });
         window.addEventListener("pointermove", (e) => { if (!cropDragging) return; cropOffsetX = e.clientX - cropStartX; cropOffsetY = e.clientY - cropStartY; applyCropTransform(); });
         window.addEventListener("pointerup", () => { cropDragging = false; });
-        function closeCropModal() { document.getElementById("crop-modal").style.display = "none"; }
         async function confirmCropSave() {
             const img = document.getElementById("crop-img");
             const z = parseFloat(document.getElementById("crop-zoom").value || 1);
@@ -2333,7 +2489,7 @@ HTML_TEMPLATE = r"""
             const dataUrl = canvas.toDataURL("image/jpeg", 0.78);
             const payload = cropType === "avatar" ? { avatar: dataUrl } : { cover: dataUrl };
             await fetch("/api/profile/update", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(payload) });
-            closeCropModal();
+            goBackNav();
             refreshState();
         }
 
@@ -2423,6 +2579,7 @@ HTML_TEMPLATE = r"""
         let currentState = null, currentUser = null, pendingPostThumb = "", pendingChatThumb = "", activeChatUserId = null, lastMsgCount = 0, pollTimer = null;
         let lastProfileSyncedId = null, activeSharePost = null, pendingShareText = "", lastRenderedChatMsgs = [];
         let deletedConvPeerIds = new Set(), activeProfileUserId = null, activeProfileTab = "posts";
+        let pendingStoryPhoto = "", activeStoryId = null, viewedPostIds = new Set();
 
         const fabWrap = document.getElementById("techdev-fab-wrap");
         const robotBtn = document.getElementById("techdev-robot-btn");
@@ -2484,25 +2641,18 @@ HTML_TEMPLATE = r"""
             }
         }
 
-        function closeTechDevChat() {
-            techdevWin.classList.remove("open");
-        }
+        function closeTechDevChat() { techdevWin.classList.remove("open"); }
 
         robotBtn.addEventListener("pointerdown", (e) => {
             if (e.button !== undefined && e.button !== 0 && e.pointerType === "mouse") return;
-            startPointerX = e.clientX;
-            startPointerY = e.clientY;
+            startPointerX = e.clientX; startPointerY = e.clientY;
             const rect = fabWrap.getBoundingClientRect();
-            dragOffsetX = e.clientX - rect.left;
-            dragOffsetY = e.clientY - rect.top;
-            isHoldingBot = false;
-            isDraggingBot = false;
+            dragOffsetX = e.clientX - rect.left; dragOffsetY = e.clientY - rect.top;
+            isHoldingBot = false; isDraggingBot = false;
             clearTimeout(holdTimer);
             holdTimer = setTimeout(() => {
-                isHoldingBot = true;
-                isDraggingBot = true;
-                robotBtn.classList.add("dragging");
-                applyBotPosition(rect.left, rect.top);
+                isHoldingBot = true; isDraggingBot = true;
+                robotBtn.classList.add("dragging"); applyBotPosition(rect.left, rect.top);
             }, 260);
         });
 
@@ -2510,34 +2660,23 @@ HTML_TEMPLATE = r"""
             if (!isDraggingBot) {
                 const moved = Math.hypot(e.clientX - startPointerX, e.clientY - startPointerY);
                 if (moved > 8 && holdTimer) {
-                    clearTimeout(holdTimer);
-                    isDraggingBot = true;
+                    clearTimeout(holdTimer); isDraggingBot = true;
                     robotBtn.classList.add("dragging");
-                    const rect = fabWrap.getBoundingClientRect();
-                    applyBotPosition(rect.left, rect.top);
+                    const rect = fabWrap.getBoundingClientRect(); applyBotPosition(rect.left, rect.top);
                 }
             }
-            if (isDraggingBot) {
-                e.preventDefault();
-                applyBotPosition(e.clientX - dragOffsetX, e.clientY - dragOffsetY);
-            }
+            if (isDraggingBot) { e.preventDefault(); applyBotPosition(e.clientX - dragOffsetX, e.clientY - dragOffsetY); }
         }, { passive: false });
 
         window.addEventListener("pointerup", (e) => {
-            clearTimeout(holdTimer);
-            holdTimer = null;
+            clearTimeout(holdTimer); holdTimer = null;
             if (isDraggingBot) {
                 const rect = fabWrap.getBoundingClientRect();
                 localStorage.setItem("busco_techdev_pos", JSON.stringify({ left: rect.left, top: rect.top }));
-                robotBtn.classList.remove("dragging");
-                isDraggingBot = false;
-                isHoldingBot = false;
-                return;
+                robotBtn.classList.remove("dragging"); isDraggingBot = false; isHoldingBot = false; return;
             }
             const moved = Math.hypot(e.clientX - startPointerX, e.clientY - startPointerY);
-            if (!isHoldingBot && moved < 8 && e.target.closest("#techdev-robot-btn")) {
-                toggleTechDevChat();
-            }
+            if (!isHoldingBot && moved < 8 && e.target.closest("#techdev-robot-btn")) toggleTechDevChat();
             isHoldingBot = false;
         });
 
@@ -2555,23 +2694,17 @@ HTML_TEMPLATE = r"""
             if (!text) return;
 
             const userBubble = document.createElement("div");
-            userBubble.className = "td-msg td-msg-user";
-            userBubble.textContent = text;
-            msgsBox.appendChild(userBubble);
-            inp.value = "";
-            msgsBox.scrollTop = msgsBox.scrollHeight;
+            userBubble.className = "td-msg td-msg-user"; userBubble.textContent = text;
+            msgsBox.appendChild(userBubble); inp.value = ""; msgsBox.scrollTop = msgsBox.scrollHeight;
 
             const loadingBubble = document.createElement("div");
-            loadingBubble.className = "td-msg td-msg-bot";
-            loadingBubble.textContent = "TechDev está pensando...";
-            msgsBox.appendChild(loadingBubble);
-            msgsBox.scrollTop = msgsBox.scrollHeight;
+            loadingBubble.className = "td-msg td-msg-bot"; loadingBubble.textContent = "TechDev está pensando...";
+            msgsBox.appendChild(loadingBubble); msgsBox.scrollTop = msgsBox.scrollHeight;
 
             btn.disabled = true;
             try {
                 const res = await fetch("/api/ai/assist", {
-                    method: "POST",
-                    headers: {"Content-Type": "application/json"},
+                    method: "POST", headers: {"Content-Type": "application/json"},
                     body: JSON.stringify({ prompt: text, mode: "chatbot" })
                 });
                 const data = await res.json();
@@ -2579,25 +2712,21 @@ HTML_TEMPLATE = r"""
             } catch (err) {
                 loadingBubble.textContent = "Error de conexión con TechDev.";
             } finally {
-                btn.disabled = false;
-                msgsBox.scrollTop = msgsBox.scrollHeight;
+                btn.disabled = false; msgsBox.scrollTop = msgsBox.scrollHeight;
             }
         }
 
         function enterApp() {
             const auth = document.getElementById("auth-screen");
             const app = document.getElementById("app-container");
-            auth.classList.add("hidden");
-            app.style.display = "block";
+            auth.classList.add("hidden"); app.style.display = "block";
             initTechDevBotState();
             setTimeout(() => { auth.style.display = "none"; }, 300);
-            touchActivity();
-            refreshState();
+            touchActivity(); refreshState();
             if (!pollTimer) pollTimer = setInterval(() => {
                 if (Date.now() - lastActivityAt > 5 * 60 * 1000) {
                     alert("Tu sesión se cerró por inactividad (más de 5 minutos).");
-                    doLogout();
-                    return;
+                    doLogout(); return;
                 }
                 refreshState();
             }, 6000);
@@ -2625,26 +2754,16 @@ HTML_TEMPLATE = r"""
             const res = await fetch("/api/state");
             const data = await res.json();
             if (!data.logged_in) {
-                if (data.force_reason && currentUser) {
-                    alert(data.force_reason);
-                    location.reload();
-                }
+                if (data.force_reason && currentUser) { alert(data.force_reason); location.reload(); }
                 return;
             }
 
-            // Si cambió el usuario de sesión en este navegador, limpiar cachés locales
             if (currentUser && currentUser.id !== data.me.id) {
-                activeChatUserId = null;
-                lastRenderedChatMsgs = [];
-                deletedConvPeerIds.clear();
-                lastProfileSyncedId = null;
-                closeTopOverlayOrDrawer();
+                activeChatUserId = null; lastRenderedChatMsgs = []; deletedConvPeerIds.clear();
+                lastProfileSyncedId = null; viewedPostIds.clear(); closeTopOverlayOrDrawer();
             }
 
-            currentState = data;
-            currentUser = data.me;
-
-            // Filtrar conversaciones eliminadas localmente en esta sesión hasta que lleguen mensajes nuevos
+            currentState = data; currentUser = data.me;
             const filteredIncoming = (data.incoming_messages || []).filter(m => !deletedConvPeerIds.has(m.sender_id));
             data.incoming_messages = filteredIncoming;
 
@@ -2673,12 +2792,9 @@ HTML_TEMPLATE = r"""
             renderSavedPosts(data.posts);
             renderOtherUsers(data.other_users);
             if (isAdmin) renderAdminPanel(data);
-            if (activeChatUserId && document.getElementById("chat-modal").style.display === "flex") {
-                loadChatMessages();
-            }
-            if (activeProfileUserId && document.getElementById("user-profile-modal").style.display === "flex") {
-                renderUserProfileContent(activeProfileUserId, activeProfileTab);
-            }
+            if (activeChatUserId && document.getElementById("chat-modal").style.display === "flex") loadChatMessages();
+            if (activeProfileUserId && document.getElementById("user-profile-modal").style.display === "flex") renderUserProfileContent(activeProfileUserId, activeProfileTab);
+            if (activeStoryId && document.getElementById("view-story-modal").style.display === "flex") renderStoryViewer(activeStoryId);
         }
 
         function renderBadges(role) {
@@ -2722,11 +2838,6 @@ HTML_TEMPLATE = r"""
                     document.getElementById("edit-age").value = me.age || "";
                     ep.value = me.province || "";
                     loadEditMunicipalities(me.municipality || "");
-                } else if (!ep.value && me.province) {
-                    ep.value = me.province;
-                    loadEditMunicipalities(me.municipality || "");
-                } else if (em && em.options.length <= 1 && ep.value) {
-                    loadEditMunicipalities(me.municipality || "");
                 }
             }
         }
@@ -2739,14 +2850,10 @@ HTML_TEMPLATE = r"""
             if (prov && PROVINCIAS_MUNICIPIOS[prov]) {
                 PROVINCIAS_MUNICIPIOS[prov].forEach(mun => {
                     const o = document.createElement("option");
-                    o.value = mun; o.textContent = mun;
-                    em.appendChild(o);
+                    o.value = mun; o.textContent = mun; em.appendChild(o);
                 });
-                if (preferredMun && PROVINCIAS_MUNICIPIOS[prov].includes(preferredMun)) {
-                    em.value = preferredMun;
-                } else if (PROVINCIAS_MUNICIPIOS[prov].length > 0) {
-                    em.value = PROVINCIAS_MUNICIPIOS[prov][0];
-                }
+                if (preferredMun && PROVINCIAS_MUNICIPIOS[prov].includes(preferredMun)) em.value = preferredMun;
+                else if (PROVINCIAS_MUNICIPIOS[prov].length > 0) em.value = PROVINCIAS_MUNICIPIOS[prov][0];
             }
         }
 
@@ -2757,9 +2864,7 @@ HTML_TEMPLATE = r"""
             });
             const data = await res.json();
             if (!data.ok) return alert(data.error);
-            lastProfileSyncedId = null;
-            alert("Usuario actualizado.");
-            refreshState();
+            lastProfileSyncedId = null; alert("Usuario actualizado."); refreshState();
         }
 
         async function saveProfileDetails() {
@@ -2770,14 +2875,11 @@ HTML_TEMPLATE = r"""
             };
             if (!payload.province || !payload.municipality) return alert("Selecciona provincia y municipio.");
             const res = await fetch("/api/profile/update", {
-                method: "POST", headers: {"Content-Type": "application/json"},
-                body: JSON.stringify(payload)
+                method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(payload)
             });
             const data = await res.json();
             if (!data.ok) return alert(data.error || "Error al guardar");
-            lastProfileSyncedId = null;
-            alert("Datos actualizados.");
-            refreshState();
+            lastProfileSyncedId = null; alert("Datos actualizados."); refreshState();
         }
 
         function renderOnlineUsers(users) {
@@ -2793,25 +2895,183 @@ HTML_TEMPLATE = r"""
             `).join("") : `<div style="font-size:0.74rem; color:var(--text-muted); padding:4px 0;">Nadie más en línea ahora</div>`;
         }
 
+        // ================= ESTADOS (CREAR, VER, QUIÉN VIO, REACCIONAR, ELIMINAR) =================
         function renderStories(stories) {
             const row = document.getElementById("storiesRow");
-            if (!stories.length) {
-                row.innerHTML = `<div style="font-size:0.76rem; color:var(--text-muted); padding:6px;">Sin estados activos ahora.</div>`;
-                return;
-            }
-            row.innerHTML = stories.map(s => `
-                <div class="story-circle-item" title="${(s.text_content || "").replace(/"/g, "")}">
-                    ${s.user_id === currentUser.id ? `<button type="button" class="story-delete-btn" onclick="deleteStory(event, ${s.id})" title="Eliminar estado">✕</button>` : ""}
+            const myAv = currentUser && currentUser.avatar
+                ? `<img src="${currentUser.avatar}">`
+                : `<span>${(currentUser && currentUser.full_name ? currentUser.full_name : "U").charAt(0)}</span>`;
+
+            const myStory = (stories || []).find(s => s.user_id === currentUser.id);
+            const myItemHtml = `
+                <div class="story-circle-item" onclick="${myStory ? `openStoryViewer(${myStory.id})` : 'openCreateStoryModal()'}">
+                    ${myStory ? `<button type="button" class="story-delete-btn" onclick="deleteStory(event, ${myStory.id})" title="Eliminar estado"><span class="ico-svg" style="width:11px;height:11px;"><svg viewBox="0 0 24 24" fill="none"><path d="M6 6L18 18M18 6L6 18" stroke="#fff" stroke-width="2.6" stroke-linecap="round"/></svg></span></button>` : ""}
+                    <div class="story-ring-wrap ${myStory ? '' : 'mine-ring'}">
+                        <div class="story-ring-inner">${myStory && myStory.image_data ? `<img src="${myStory.image_data}">` : myAv}</div>
+                    </div>
+                    <button type="button" class="story-plus-badge" onclick="event.stopPropagation(); openCreateStoryModal();" title="Agregar estado">
+                        <span class="ico-svg" style="width:13px;height:13px;">${SVG_PLUS_REAL}</span>
+                    </button>
+                    <span class="story-label">Mi estado</span>
+                </div>`;
+
+            const othersHtml = (stories || []).filter(s => s.user_id !== currentUser.id).map(s => {
+                const inner = s.image_data
+                    ? `<img src="${s.image_data}">`
+                    : (s.avatar ? `<img src="${s.avatar}">` : `<span>${(s.text_content || s.username).slice(0, 6)}</span>`);
+                return `
+                <div class="story-circle-item" onclick="openStoryViewer(${s.id})" title="${(s.text_content || s.username).replace(/"/g, "")}">
                     <div class="story-ring-wrap">
-                        <div class="story-ring-inner">
-                            ${s.image_data ? `<img src="${s.image_data}">` : `<span>${(s.text_content || s.username).slice(0, 6)}</span>`}
-                        </div>
+                        <div class="story-ring-inner">${inner}</div>
+                    </div>
+                    <div class="story-sub-badge">
+                        <span class="ico-svg" style="width:12px;height:12px;"><svg viewBox="0 0 24 24" fill="none"><circle cx="12" cy="8" r="4" fill="#111827"/><path d="M4.5 19.5C4.5 16.2 7.8 14 12 14C16.2 14 19.5 16.2 19.5 19.5" stroke="#111827" stroke-width="2.2" stroke-linecap="round"/></svg></span>
                     </div>
                     <span class="story-label">@${s.username}</span>
-                </div>
-            `).join("");
+                </div>`;
+            }).join("");
+
+            row.innerHTML = myItemHtml + othersHtml;
         }
 
+        function openCreateStoryModal() {
+            pendingStoryPhoto = "";
+            document.getElementById("story-text-input").value = "";
+            document.getElementById("story-photo-input").value = "";
+            document.getElementById("story-photo-preview").style.display = "none";
+            document.getElementById("story-photo-status").innerText = "Sin foto";
+            document.getElementById("create-story-modal").style.display = "flex";
+            pushNavState("modal:create-story");
+        }
+
+        function handleStoryPhoto(e) {
+            const file = e.target.files[0];
+            if (!file) return;
+            createThumbnailDataUrl(file, 540, 0.72, (thumb) => {
+                pendingStoryPhoto = thumb;
+                const prev = document.getElementById("story-photo-preview");
+                prev.src = thumb; prev.style.display = "block";
+                document.getElementById("story-photo-status").innerText = "Foto lista";
+            });
+        }
+
+        async function publishStory() {
+            const txt = document.getElementById("story-text-input").value.trim();
+            if (!txt && !pendingStoryPhoto) return alert("Escribe un texto o elige una foto para tu estado.");
+            const res = await fetch("/api/stories", {
+                method: "POST", headers: {"Content-Type": "application/json"},
+                body: JSON.stringify({ text_content: txt, image_data: pendingStoryPhoto })
+            });
+            const data = await res.json();
+            if (!data.ok) return alert(data.error || "No se pudo publicar el estado.");
+            pendingStoryPhoto = "";
+            goBackNav();
+            refreshState();
+        }
+
+        async function openStoryViewer(storyId) {
+            activeStoryId = storyId;
+            document.getElementById("view-story-modal").style.display = "flex";
+            pushNavState("modal:view-story");
+            try { await fetch(`/api/stories/${storyId}/view`, { method: "POST" }); } catch (e) {}
+            await refreshState();
+            renderStoryViewer(storyId);
+        }
+
+        function renderStoryViewer(storyId) {
+            const card = document.getElementById("story-viewer-card");
+            const st = (currentState && currentState.stories || []).find(x => x.id === storyId);
+            if (!st) {
+                card.innerHTML = `<div style="padding:12px; text-align:center; color:var(--text-muted);">Este estado ya expiró o fue eliminado.</div>`;
+                return;
+            }
+            const rx = st.reactions || {};
+            const rxButtons = Object.keys(REAL_EMOJIS).map(k => {
+                const active = st.my_reaction === k;
+                const cnt = rx[k] || 0;
+                return `<button type="button" class="react-chip" style="${active ? 'border-color:#ffd700;background:rgba(212,175,55,0.2);' : ''}" onclick="reactToStory(${st.id}, '${k}')">
+                    <span class="ico-svg" style="width:15px;height:15px;">${REAL_EMOJIS[k].svg}</span>
+                    <span>${REAL_EMOJIS[k].label}</span>
+                    ${cnt ? `<b>${cnt}</b>` : ""}
+                </button>`;
+            }).join("");
+
+            const totalRx = Object.values(rx).reduce((a, b) => a + b, 0);
+            const viewers = st.viewers || [];
+            const viewersHtml = viewers.length ? viewers.map(v => `
+                <div class="story-viewer-row" onclick="goBackNav(); openUserProfile(${v.user_id});" style="cursor:pointer;">
+                    <div style="display:flex; align-items:center; gap:9px; min-width:0;">
+                        <div class="avatar-img" style="width:32px;height:32px;font-size:0.78rem;">${v.avatar ? `<img src="${v.avatar}" style="width:100%;height:100%;border-radius:50%;object-fit:cover;">` : (v.full_name || "U").charAt(0)}</div>
+                        <div style="min-width:0;">
+                            <div style="font-weight:700;font-size:0.82rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${v.full_name}</div>
+                            <div style="font-size:0.7rem;color:#ffd700;">@${v.username}</div>
+                        </div>
+                    </div>
+                    <span class="ico-svg" style="width:15px;height:15px;opacity:0.8;">${SVG_EYE_REAL}</span>
+                </div>
+            `).join("") : `<div style="font-size:0.78rem; color:var(--text-muted); padding:4px 2px;">Aún no hay visualizaciones de otros usuarios.</div>`;
+
+            card.innerHTML = `
+                <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px; gap:8px;">
+                    <div style="display:flex; align-items:center; gap:8px; min-width:0;">
+                        <div class="avatar-img" style="width:36px;height:36px;font-size:0.85rem;">${st.avatar ? `<img src="${st.avatar}" style="width:100%;height:100%;border-radius:50%;object-fit:cover;">` : st.full_name.charAt(0)}</div>
+                        <div style="min-width:0;">
+                            <div style="font-weight:700; font-size:0.88rem; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${st.full_name}</div>
+                            <div style="font-size:0.72rem; color:#ffd700; display:inline-flex; align-items:center; gap:4px;">
+                                <span>@${st.username}</span>
+                                <span class="ico-svg" style="width:13px;height:13px;">${SVG_CLOCK_24H}</span>
+                                <span>24h</span>
+                            </div>
+                        </div>
+                    </div>
+                    <div style="display:flex; gap:6px; align-items:center;">
+                        ${st.user_id === currentUser.id ? `<button type="button" class="gold-btn" style="border-color:#ef4444;color:#fca5a5;padding:5px 10px;font-size:0.72rem;" onclick="deleteStory(event, ${st.id})"><span class="ico-svg" style="width:13px;height:13px;">${SVG_TRASH_REAL}</span><span>Eliminar</span></button>` : ""}
+                        <button type="button" class="circle-icon-btn" onclick="goBackNav()">
+                            <span class="ico-svg" style="width:14px;height:14px;"><svg viewBox="0 0 24 24" fill="none"><path d="M6 6L18 18M18 6L6 18" stroke="#ff5e7e" stroke-width="2.4" stroke-linecap="round"/></svg></span>
+                        </button>
+                    </div>
+                </div>
+                ${st.image_data ? `<img src="${st.image_data}" style="width:100%; max-height:240px; object-fit:cover; border-radius:14px; margin-bottom:10px;">` : ""}
+                ${st.text_content ? `<div style="padding:12px; background:var(--surface-soft); border-radius:14px; font-size:0.94rem; margin-bottom:10px;">${renderRealTokens(st.text_content)}</div>` : ""}
+                <div class="story-stats-bar">
+                    <span class="story-stat-item">
+                        <span class="ico-svg" style="width:16px;height:16px;">${SVG_EYE_REAL}</span>
+                        <span>${st.views_count || 0} vistas</span>
+                    </span>
+                    <span class="story-stat-item">
+                        <span class="ico-svg" style="width:15px;height:15px;">${SVG_REACTION_COUNTER}</span>
+                        <span>${totalRx} reacciones</span>
+                    </span>
+                </div>
+                <div style="display:flex; flex-wrap:wrap; gap:6px;">${rxButtons}</div>
+                <div class="story-viewers-box">
+                    <div style="font-size:0.76rem; font-weight:700; color:#ffd700; margin-bottom:7px; display:flex; align-items:center; gap:6px;">
+                        <span class="ico-svg" style="width:15px;height:15px;">${SVG_EYE_REAL}</span>
+                        <span>Visto por (${viewers.length})</span>
+                    </div>
+                    <div style="max-height:145px; overflow-y:auto;">${viewersHtml}</div>
+                </div>
+            `;
+        }
+
+        async function reactToStory(storyId, reaction) {
+            await fetch(`/api/stories/${storyId}/react`, {
+                method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({ reaction })
+            });
+            refreshState();
+        }
+
+        async function deleteStory(e, id) {
+            if (e) e.stopPropagation();
+            await fetch(`/api/stories/${id}`, { method: "DELETE" });
+            if (activeStoryId === id) {
+                activeStoryId = null;
+                goBackNav();
+            }
+            refreshState();
+        }
+
+        // ================= POSTS + VISTAS =================
         function handlePostPhoto(e) {
             const file = e.target.files[0];
             if (!file) return;
@@ -2828,24 +3088,17 @@ HTML_TEMPLATE = r"""
             const btn = document.getElementById("ai-assist-btn");
             const prompt = textarea.value.trim();
             if (!prompt) return alert("Escribe primero una idea o borrador en el cuadro.");
-            btn.disabled = true;
-            const prevLabel = btn.innerText;
-            btn.innerText = "Pensando...";
+            btn.disabled = true; const prevLabel = btn.innerText; btn.innerText = "Pensando...";
             try {
                 const res = await fetch("/api/ai/assist", {
-                    method: "POST",
-                    headers: {"Content-Type": "application/json"},
+                    method: "POST", headers: {"Content-Type": "application/json"},
                     body: JSON.stringify({ prompt, mode: "post" })
                 });
                 const data = await res.json();
                 if (data.ok && data.reply) textarea.value = data.reply;
                 else alert(data.error || "No se pudo obtener respuesta de la IA.");
-            } catch (e) {
-                alert("Error de conexión con la IA.");
-            } finally {
-                btn.disabled = false;
-                btn.innerText = prevLabel;
-            }
+            } catch (e) { alert("Error de conexión con la IA."); }
+            finally { btn.disabled = false; btn.innerText = prevLabel; }
         }
 
         async function assistChatWithAI() {
@@ -2857,24 +3110,17 @@ HTML_TEMPLATE = r"""
                 prompt = `Sugiere una respuesta breve y amigable para este mensaje en el chat: "${lastMsg.body || "Hola"}"`;
             }
             if (!prompt) return alert("Escribe algo o ten algún mensaje en el chat para pedir sugerencias a la IA.");
-            btn.disabled = true;
-            const prevLabel = btn.innerText;
-            btn.innerText = "...";
+            btn.disabled = true; const prevLabel = btn.innerText; btn.innerText = "...";
             try {
                 const res = await fetch("/api/ai/assist", {
-                    method: "POST",
-                    headers: {"Content-Type": "application/json"},
+                    method: "POST", headers: {"Content-Type": "application/json"},
                     body: JSON.stringify({ prompt, mode: "chat" })
                 });
                 const data = await res.json();
                 if (data.ok && data.reply) { input.value = data.reply; input.focus(); }
                 else alert(data.error || "No se pudo obtener respuesta de la IA.");
-            } catch (e) {
-                alert("Error de conexión con la IA.");
-            } finally {
-                btn.disabled = false;
-                btn.innerText = prevLabel;
-            }
+            } catch (e) { alert("Error de conexión con la IA."); }
+            finally { btn.disabled = false; btn.innerText = prevLabel; }
         }
 
         async function assistSearchWithAI() {
@@ -2882,28 +3128,17 @@ HTML_TEMPLATE = r"""
             const btn = document.getElementById("ai-search-btn");
             const q = inp.value.trim();
             if (!q) return alert("Escribe una consulta o tema en el buscador para que la IA lo refine.");
-            btn.disabled = true;
-            const prevLabel = btn.innerText;
-            btn.innerText = "...";
+            btn.disabled = true; const prevLabel = btn.innerText; btn.innerText = "...";
             try {
                 const res = await fetch("/api/ai/assist", {
-                    method: "POST",
-                    headers: {"Content-Type": "application/json"},
+                    method: "POST", headers: {"Content-Type": "application/json"},
                     body: JSON.stringify({ prompt: q, mode: "search" })
                 });
                 const data = await res.json();
-                if (data.ok && data.reply) {
-                    inp.value = data.reply.replace(/^["']|["']$/g, "").trim();
-                    runSearchFilter();
-                } else {
-                    alert(data.error || "No se pudo consultar la IA.");
-                }
-            } catch (e) {
-                alert("Error de conexión con la IA.");
-            } finally {
-                btn.disabled = false;
-                btn.innerText = prevLabel;
-            }
+                if (data.ok && data.reply) { inp.value = data.reply.replace(/^["']|["']$/g, "").trim(); runSearchFilter(); }
+                else alert(data.error || "No se pudo consultar la IA.");
+            } catch (e) { alert("Error de conexión con la IA."); }
+            finally { btn.disabled = false; btn.innerText = prevLabel; }
         }
 
         async function publishPost() {
@@ -2919,8 +3154,39 @@ HTML_TEMPLATE = r"""
             document.getElementById("post-photo-input").value = "";
             document.getElementById("post-photo-preview").style.display = "none";
             document.getElementById("post-photo-status").innerText = "Sin foto";
-            pendingPostThumb = "";
-            refreshState();
+            pendingPostThumb = ""; refreshState();
+        }
+
+        async function registerPostView(postId) {
+            if (viewedPostIds.has(postId)) return;
+            viewedPostIds.add(postId);
+            try {
+                const res = await fetch(`/api/posts/${postId}/view`, { method: "POST" });
+                const data = await res.json();
+                if (data.ok) {
+                    const el = document.getElementById(`post-views-${postId}`);
+                    if (el) el.innerText = data.views_count;
+                }
+            } catch (e) {}
+        }
+
+        let postViewObserver = null;
+        function observeVisiblePosts() {
+            if (!("IntersectionObserver" in window)) {
+                document.querySelectorAll("[data-post-view-id]").forEach(el => registerPostView(Number(el.dataset.postViewId)));
+                return;
+            }
+            if (!postViewObserver) {
+                postViewObserver = new IntersectionObserver((entries) => {
+                    entries.forEach(entry => {
+                        if (entry.isIntersecting) {
+                            const pid = Number(entry.target.dataset.postViewId);
+                            if (pid) registerPostView(pid);
+                        }
+                    });
+                }, { threshold: 0.35 });
+            }
+            document.querySelectorAll("[data-post-view-id]").forEach(el => postViewObserver.observe(el));
         }
 
         async function reactPost(postId, reaction, btnEl) {
@@ -2958,10 +3224,7 @@ HTML_TEMPLATE = r"""
             document.getElementById("share-sheet-backdrop").classList.add("open");
             pushNavState("modal:share");
         }
-
-        function closeShareSheet() {
-            document.getElementById("share-sheet-backdrop").classList.remove("open");
-        }
+        function closeShareSheet() { document.getElementById("share-sheet-backdrop").classList.remove("open"); }
 
         async function shareSheetRepost() {
             if (!activeSharePost) return;
@@ -2969,10 +3232,7 @@ HTML_TEMPLATE = r"""
             closeShareSheet();
             const res = await fetch(`/api/posts/${pid}/repost`, { method: "POST" });
             const data = await res.json();
-            if (data.ok) {
-                alert("Repostado en tu perfil.");
-                refreshState();
-            }
+            if (data.ok) { alert("Repostado en tu perfil."); refreshState(); }
         }
 
         async function shareSheetNative() {
@@ -2992,25 +3252,20 @@ HTML_TEMPLATE = r"""
             if (navigator.clipboard && navigator.clipboard.writeText) {
                 navigator.clipboard.writeText(url).then(() => alert("Enlace copiado al portapapeles."))
                     .catch(() => prompt("Copia el enlace:", url));
-            } else {
-                prompt("Copia el enlace:", url);
-            }
+            } else { prompt("Copia el enlace:", url); }
         }
 
         function shareSheetCopyLink() {
             if (!activeSharePost) return;
             const url = getPostShareUrl(activeSharePost);
-            closeShareSheet();
-            shareSheetCopyLinkFromUrl(url);
+            closeShareSheet(); shareSheetCopyLinkFromUrl(url);
         }
 
         function shareSheetSendMessage() {
             if (!activeSharePost || !currentState) return;
             const url = getPostShareUrl(activeSharePost);
             const preview = (activeSharePost.content || "").trim();
-            pendingShareText = preview
-                ? `${preview.slice(0, 120)} — ${url}`
-                : `Publicación de @${activeSharePost.username}: ${url}`;
+            pendingShareText = preview ? `${preview.slice(0, 120)} — ${url}` : `Publicación de @${activeSharePost.username}: ${url}`;
             closeShareSheet();
 
             const titleEl = document.getElementById("tray-title");
@@ -3030,28 +3285,23 @@ HTML_TEMPLATE = r"""
                 </div>
             `).join("") : `<div style="font-size:0.8rem; color:var(--text-muted);">No hay otros usuarios disponibles.</div>`;
             document.getElementById("tray-modal").style.display = "flex";
+            pushNavState("modal:tray");
         }
 
         async function sendSharedPostToUser(targetUserId, targetName) {
-            const textToSend = pendingShareText;
-            pendingShareText = "";
-            closeTrayModal();
+            const textToSend = pendingShareText; pendingShareText = ""; goBackNav();
             if (!textToSend) return;
             await fetch(`/api/chat/${targetUserId}/open`, { method: "POST" });
             await fetch(`/api/chat/${targetUserId}`, {
-                method: "POST",
-                headers: {"Content-Type": "application/json"},
+                method: "POST", headers: {"Content-Type": "application/json"},
                 body: JSON.stringify({ body: textToSend, image_thumb: "" })
             });
-            playRealtimeSound("message");
-            openChat(targetUserId, targetName);
+            playRealtimeSound("message"); openChat(targetUserId, targetName);
         }
 
         function setReplyTarget(postId, commentId, username) {
             const inp = document.getElementById(`comment-input-${postId}`);
-            inp.dataset.parentId = commentId;
-            inp.placeholder = `Respondiendo a @${username}...`;
-            inp.focus();
+            inp.dataset.parentId = commentId; inp.placeholder = `Respondiendo a @${username}...`; inp.focus();
         }
 
         async function sendComment(postId) {
@@ -3069,6 +3319,7 @@ HTML_TEMPLATE = r"""
         function buildPostCardHtml(p) {
             const likeCnt = ((p.reactions && (p.reactions.love || 0)) + (p.reactions && (p.reactions.like || 0))) || 0;
             const commentCnt = (p.comments || []).length;
+            const viewsCnt = p.views_count || 0;
             const isLiked = p.my_reaction === "love" || p.my_reaction === "like";
             const sharePayload = JSON.stringify({id: p.id, username: p.username, content: p.content || "", image_thumb: p.image_thumb || ""}).replace(/'/g, "&#39;");
 
@@ -3085,9 +3336,10 @@ HTML_TEMPLATE = r"""
             const icoHeart = `<svg viewBox="0 0 24 24" fill="none"><path d="M12 20.5C12 20.5 3.5 14.8 3.5 8.8C3.5 6.1 5.7 4 8.3 4C10 4 11.4 4.8 12 6C12.6 4.8 14 4 15.7 4C18.3 4 20.5 6.1 20.5 8.8C20.5 14.8 12 20.5 12 20.5Z" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round" ${isLiked ? 'fill="currentColor"' : 'fill="none"'}/></svg>`;
             const icoComment = `<svg viewBox="0 0 24 24" fill="none"><path d="M4 5.5C4 4.1 5.1 3 6.5 3H17.5C18.9 3 20 4.1 20 5.5V14.5C20 15.9 18.9 17 17.5 17H9.2L5.2 20.5C4.6 21 3.7 20.6 3.7 19.8V5.5Z" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round" fill="none"/></svg>`;
             const icoShare = `<svg viewBox="0 0 24 24" fill="none"><path d="M22 2L11 13" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/><path d="M22 2L15 22L11 13L2 9L22 2Z" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round" fill="none"/></svg>`;
+            const icoEye = `<svg viewBox="0 0 24 24" fill="none"><path d="M2.5 12C4.6 7.8 8 5.5 12 5.5C16 5.5 19.4 7.8 21.5 12C19.4 16.2 16 18.5 12 18.5C8 18.5 4.6 16.2 2.5 12Z" stroke="currentColor" stroke-width="1.8"/><circle cx="12" cy="12" r="2.8" stroke="currentColor" stroke-width="1.8"/></svg>`;
 
             return `
-            <div class="card-box" id="post-${p.id}">
+            <div class="card-box" id="post-${p.id}" data-post-view-id="${p.id}">
                 <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px; gap:6px;">
                     <div style="display:flex; align-items:center; gap:10px; min-width:0; cursor:pointer;" onclick="openUserProfile(${p.user_id})">
                         <div class="avatar-wrap" style="width:40px; height:40px; flex-shrink:0;">
@@ -3124,6 +3376,10 @@ HTML_TEMPLATE = r"""
                         <span class="act-ico">${icoComment}</span>
                         <span class="action-count">${commentCnt || ""}</span>
                     </button>
+                    <span class="action-btn" style="cursor:default; color:#9ca3af;" title="Visualizaciones">
+                        <span class="act-ico">${icoEye}</span>
+                        <span class="action-count" id="post-views-${p.id}">${viewsCnt}</span>
+                    </span>
                     <button type="button" class="action-btn" onclick='openShareSheet(${sharePayload})' title="Compartir">
                         <span class="act-ico">${icoShare}</span>
                     </button>
@@ -3141,6 +3397,7 @@ HTML_TEMPLATE = r"""
 
         function renderPosts(posts) {
             document.getElementById("postsList").innerHTML = posts.map(buildPostCardHtml).join("");
+            observeVisiblePosts();
         }
 
         function renderSavedPosts(posts) {
@@ -3152,8 +3409,7 @@ HTML_TEMPLATE = r"""
         function renderOtherUsers(users) {
             const list = document.getElementById("usersList");
             if (!users.length) {
-                list.innerHTML = `<div class="card-box" style="color:var(--text-muted);">Aún no hay otros usuarios registrados.</div>`;
-                return;
+                list.innerHTML = `<div class="card-box" style="color:var(--text-muted);">Aún no hay otros usuarios registrados.</div>`; return;
             }
             const isAdmin = currentUser && currentUser.role === "Administrador";
 
@@ -3238,12 +3494,10 @@ HTML_TEMPLATE = r"""
             refreshState();
         }
         async function adminDeletePost(postId) {
-            await fetch(`/api/admin/post/${postId}`, { method: "DELETE" });
-            refreshState();
+            await fetch(`/api/admin/post/${postId}`, { method: "DELETE" }); refreshState();
         }
         async function resolveReport(reportId) {
-            await fetch(`/api/admin/reports/${reportId}/resolve`, { method: "POST" });
-            refreshState();
+            await fetch(`/api/admin/reports/${reportId}/resolve`, { method: "POST" }); refreshState();
         }
         async function assignRole(targetId, role) {
             const res = await fetch(`/api/users/${targetId}/role`, { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({role}) });
@@ -3252,17 +3506,8 @@ HTML_TEMPLATE = r"""
             refreshState();
         }
 
-        async function deleteStory(e, id) {
-            e.stopPropagation();
-            await fetch(`/api/stories/${id}`, {method: "DELETE"});
-            refreshState();
-        }
-
         async function sendFriendReq(targetId) {
-            if (currentUser && targetId === currentUser.id) {
-                alert("No puedes enviarte solicitud de amistad a ti mismo.");
-                return;
-            }
+            if (currentUser && targetId === currentUser.id) { alert("No puedes enviarte solicitud de amistad a ti mismo."); return; }
             const res = await fetch("/api/friends/request", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({target_id: targetId}) });
             const data = await res.json();
             if (!data.ok && data.error) alert(data.error);
@@ -3283,7 +3528,7 @@ HTML_TEMPLATE = r"""
                      ontouchend="msgLongPressEnd()" ontouchmove="msgLongPressEnd()"
                      onmousedown="msgLongPressStart(event, ${m.sender_id}, '${name}')"
                      onmouseup="msgLongPressEnd()" onmouseleave="msgLongPressEnd()"
-                     onclick="if(!window._msgLongPressed){closeMessagesInbox(); openChat(${m.sender_id}, '${name}');} window._msgLongPressed=false;">
+                     onclick="if(!window._msgLongPressed){goBackNav(); openChat(${m.sender_id}, '${name}');} window._msgLongPressed=false;">
                     <div class="msg-conv-avatar">${m.sender_avatar ? `<img src="${m.sender_avatar}">` : (m.sender_name || "?").charAt(0)}</div>
                     <div class="msg-conv-meta">
                         <div class="msg-conv-name">${m.sender_name || m.sender_username}</div>
@@ -3295,104 +3540,165 @@ HTML_TEMPLATE = r"""
 
         let _msgLPTimer = null;
         function msgLongPressStart(e, userId, name) {
-            window._msgLongPressed = false;
-            clearTimeout(_msgLPTimer);
+            window._msgLongPressed = false; clearTimeout(_msgLPTimer);
             _msgLPTimer = setTimeout(async () => {
                 window._msgLongPressed = true;
                 if (confirm("¿Eliminar esta conversación? Se borrarán todos los mensajes.")) {
                     deletedConvPeerIds.add(userId);
-                    if (activeChatUserId === userId) {
-                        lastRenderedChatMsgs = [];
-                        document.getElementById("chat-messages").innerHTML = "";
-                    }
+                    if (activeChatUserId === userId) { lastRenderedChatMsgs = []; document.getElementById("chat-messages").innerHTML = ""; }
                     await fetch(`/api/chat/${userId}/delete`, { method: "POST" });
                     if (currentState && currentState.incoming_messages) {
                         currentState.incoming_messages = currentState.incoming_messages.filter(m => m.sender_id !== userId);
                     }
-                    openMessagesInbox();
-                    refreshState();
+                    openMessagesInbox(false); refreshState();
                 }
-            }, 650);
+            }, 600);
         }
         function msgLongPressEnd() { clearTimeout(_msgLPTimer); }
 
-        function openMessagesInbox() {
+        function openMessagesInbox(pushHistory = true) {
             if (!currentState) return;
-            const visibleMsgs = (currentState.incoming_messages || []).filter(m => !deletedConvPeerIds.has(m.sender_id));
-            const ids = visibleMsgs.map(m => m.id);
-            localStorage.setItem("busco_seen_msg", JSON.stringify(ids));
+            const seenMsg = JSON.parse(localStorage.getItem("busco_seen_msg") || "[]");
+            const allMsgIds = (currentState.incoming_messages || []).map(m => m.id);
+            localStorage.setItem("busco_seen_msg", JSON.stringify([...new Set([...seenMsg, ...allMsgIds])]));
             const bMsg = document.getElementById("bubble-messages");
-            if (bMsg) { bMsg.classList.remove("show"); bMsg.innerText = "0"; }
+            bMsg.innerText = "0"; bMsg.classList.remove("show"); lastMsgCount = 0;
 
+            const bySender = new Map();
+            (currentState.incoming_messages || []).forEach(m => {
+                if (deletedConvPeerIds.has(m.sender_id)) return;
+                if (!bySender.has(m.sender_id)) bySender.set(m.sender_id, m);
+            });
             const list = document.getElementById("messages-inbox-list");
-            const bySender = {};
-            visibleMsgs.forEach(m => { if (!bySender[m.sender_id]) bySender[m.sender_id] = m; });
-            const convs = Object.values(bySender);
-            window._msgInboxConvs = convs;
-            list.innerHTML = convs.length ? convs.map(buildMsgConvRow).join("") : `<div style="padding:24px; text-align:center; color:#9ca3af;">No hay mensajes. Toca el lápiz para escribir.</div>`;
-            document.getElementById("msg-search-input").value = "";
-            document.getElementById("messages-inbox").classList.add("open");
-            pushNavState("modal:inbox");
+            const arr = [...bySender.values()];
+            list.innerHTML = arr.length ? arr.map(buildMsgConvRow).join("") : `<div style="padding:24px; text-align:center; color:var(--text-muted); font-size:0.86rem;">No tienes mensajes nuevos. Toca el lápiz arriba para iniciar uno.</div>`;
+            const inbox = document.getElementById("messages-inbox");
+            if (!inbox.classList.contains("open")) { inbox.classList.add("open"); if (pushHistory) pushNavState("modal:inbox"); }
         }
-        function closeMessagesInbox() {
-            document.getElementById("messages-inbox").classList.remove("open");
-        }
+
         function filterMsgInbox() {
-            const q = (document.getElementById("msg-search-input").value || "").toLowerCase();
-            const convs = window._msgInboxConvs || [];
-            const list = document.getElementById("messages-inbox-list");
-            const filtered = convs.filter(m =>
-                !q || (m.sender_name || "").toLowerCase().includes(q) || (m.sender_username || "").toLowerCase().includes(q) || (m.body || "").toLowerCase().includes(q)
-            );
-            list.innerHTML = filtered.length ? filtered.map(buildMsgConvRow).join("") : `<div style="padding:16px; color:#9ca3af; text-align:center;">Sin resultados</div>`;
+            const q = (document.getElementById("msg-search-input").value || "").trim().toLowerCase();
+            document.querySelectorAll("#messages-inbox-list .msg-conv-row").forEach(row => {
+                row.style.display = row.innerText.toLowerCase().includes(q) ? "flex" : "none";
+            });
         }
 
-        function openNotifInbox() {
-            if (!currentState) return;
-            const ids = (currentState.received_reactions || []).map(r => r.id);
-            localStorage.setItem("busco_seen_react", JSON.stringify(ids));
-            fetch("/api/notifications/mark_read", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({kind: "mentions"}) });
-            const bReact = document.getElementById("bubble-reactions");
-            if (bReact) { bReact.classList.remove("show"); bReact.innerText = "0"; }
-
+        function openNewMessagePicker() {
             const titleEl = document.getElementById("tray-title");
             const bodyEl = document.getElementById("tray-body");
-            titleEl.innerText = "Notificaciones";
-            const reacts = currentState.received_reactions || [];
-            const mentions = currentState.mention_notifs || [];
-            let html = "";
-            mentions.forEach(n => {
-                html += `<div class="comment-item" style="cursor:pointer;" onclick="closeTrayModal(); goHomeFeed();">
-                    <div><b>@${n.actor_username}</b> te mencionó en un comentario</div>
-                    <div style="font-size:0.76rem; color:var(--text-muted);">"${(n.body || "").slice(0, 60)}"</div>
-                </div>`;
-            });
-            reacts.forEach(r => {
-                html += `<div class="comment-item" style="display:flex; align-items:center; gap:10px;">
-                    <span class="ico-svg" style="width:22px;height:22px;">${(REAL_EMOJIS[r.reaction] || REAL_EMOJIS.love).svg}</span>
-                    <div><b>@${r.actor_username}</b> reaccionó a tu publicación
-                    <div style="font-size:0.76rem; color:var(--text-muted);">"${(r.post_preview || "").slice(0, 45)}"</div></div>
-                </div>`;
-            });
-            bodyEl.innerHTML = html || `<div style="font-size:0.8rem; color:var(--text-muted);">Sin notificaciones nuevas.</div>`;
+            titleEl.innerText = "Nuevo mensaje";
+            const users = (currentState && currentState.other_users) || [];
+            bodyEl.innerHTML = users.length ? users.map(u => `
+                <div class="comment-item" style="display:flex; justify-content:space-between; align-items:center; gap:8px; cursor:pointer;" onclick="goBackNav(); openChat(${u.id}, '${(u.full_name || "").replace(/'/g, "")}')">
+                    <div style="display:flex; align-items:center; gap:10px; min-width:0;">
+                        <div class="avatar-img" style="width:36px;height:36px;font-size:0.85rem;">${u.avatar ? `<img src="${u.avatar}" style="width:100%;height:100%;border-radius:50%;object-fit:cover;">` : (u.full_name || "?").charAt(0)}</div>
+                        <div style="min-width:0;">
+                            <div style="font-weight:700; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${u.full_name}</div>
+                            <div style="font-size:0.74rem; color:#ffd700;">@${u.username}</div>
+                        </div>
+                    </div>
+                    <span class="gold-btn" style="padding:5px 10px; font-size:0.72rem;">Chatear</span>
+                </div>
+            `).join("") : `<div style="font-size:0.8rem; color:var(--text-muted);">No hay otros usuarios disponibles.</div>`;
             document.getElementById("tray-modal").style.display = "flex";
             pushNavState("modal:tray");
         }
 
-        async function reactChatMessage(msgId, reaction) {
-            await fetch(`/api/messages/${msgId}/react`, {
-                method: "POST", headers: {"Content-Type": "application/json"},
-                body: JSON.stringify({ reaction })
-            });
-            loadChatMessages();
+        function openUserProfile(userId, tab = "posts") {
+            activeProfileUserId = userId; activeProfileTab = tab;
+            renderUserProfileContent(userId, tab);
+            document.getElementById("user-profile-modal").style.display = "flex";
+            pushNavState("modal:user-profile");
         }
 
-        async function deleteChatMessage(msgId) {
-            if (!confirm("¿Eliminar este mensaje?")) return;
-            lastRenderedChatMsgs = lastRenderedChatMsgs.filter(m => m.id !== msgId);
-            await fetch(`/api/messages/${msgId}`, { method: "DELETE" });
-            loadChatMessages();
-            refreshState();
+        function renderUserProfileContent(userId, tab) {
+            activeProfileTab = tab;
+            const body = document.getElementById("user-profile-body");
+            if (!currentState) return;
+            const u = currentUser && currentUser.id === userId ? currentUser : (currentState.other_users || []).find(x => x.id === userId);
+            if (!u) return;
+
+            const userPosts = (currentState.posts || []).filter(p => p.user_id === userId);
+            const userReplies = (currentState.replies_by_user && currentState.replies_by_user[userId]) || [];
+            const userLikes = (currentState.posts || []).filter(p => p.my_reaction && currentUser && currentUser.id === userId);
+
+            let tabHtml = "";
+            if (tab === "posts") {
+                tabHtml = userPosts.length ? userPosts.map(p => `<div class="card-box" style="margin:10px 0;"><div style="font-size:0.86rem;">${renderRealTokens(p.content || "[Foto]")}</div>${p.image_thumb ? `<img src="${p.image_thumb}" style="width:100%;max-height:180px;object-fit:cover;border-radius:10px;margin-top:8px;">` : ""}</div>`).join("") : `<div style="padding:18px;text-align:center;color:#9ca3af;font-size:0.84rem;">No hay publicaciones aún.</div>`;
+            } else if (tab === "replies") {
+                tabHtml = userReplies.length ? userReplies.map(r => `<div class="comment-item" style="margin:8px 0;"><div style="font-size:0.74rem;color:#9ca3af;">Respondió en post de @${r.post_author}:</div><div style="margin-top:3px;">${renderRealTokens(r.body)}</div></div>`).join("") : `<div style="padding:18px;text-align:center;color:#9ca3af;font-size:0.84rem;">No hay respuestas aún.</div>`;
+            } else {
+                tabHtml = userLikes.length ? userLikes.map(p => `<div class="card-box" style="margin:10px 0;"><div style="font-size:0.86rem;">@${p.username}: ${renderRealTokens(p.content || "[Foto]")}</div></div>`).join("") : `<div style="padding:18px;text-align:center;color:#9ca3af;font-size:0.84rem;">Sin me gusta registrados aquí.</div>`;
+            }
+
+            const isMe = currentUser && currentUser.id === userId;
+            const actionButtons = isMe ? "" : `
+                <div class="up-actions">
+                    <button type="button" class="up-btn" onclick="goBackNav(); openChat(${u.id}, '${(u.full_name || "").replace(/'/g, "")}')">Mensaje</button>
+                    <button type="button" class="up-btn primary" onclick="sendFriendReq(${u.id})">${u.friend_status === "friends" ? "Amigos" : (u.friend_status === "sent" ? "Enviada" : "+ Amigo")}</button>
+                </div>`;
+
+            body.innerHTML = `
+                <div class="card-box" style="padding:0;overflow:hidden;max-height:88vh;overflow-y:auto;">
+                    ${u.cover ? `<img class="up-cover" src="${u.cover}">` : `<div class="up-cover"></div>`}
+                    <div class="up-avatar-row">
+                        <div class="up-avatar">${u.avatar ? `<img src="${u.avatar}">` : (u.full_name || "?").charAt(0)}</div>
+                        ${actionButtons}
+                    </div>
+                    <div class="up-info">
+                        <div class="up-name">${u.full_name}${renderBadges(u.role)}</div>
+                        <div class="up-handle">@${u.username}</div>
+                        <div class="up-meta"><span>${u.province || ""}, ${u.municipality || ""}</span><span>Se unió el ${u.joined_at || "28 nov. 2026"}</span></div>
+                        <div class="up-tabs">
+                            <div class="up-tab ${tab === "posts" ? "active" : ""}" onclick="renderUserProfileContent(${userId}, 'posts')">Publicaciones</div>
+                            <div class="up-tab ${tab === "replies" ? "active" : ""}" onclick="renderUserProfileContent(${userId}, 'replies')">Respuestas</div>
+                            <div class="up-tab ${tab === "likes" ? "active" : ""}" onclick="renderUserProfileContent(${userId}, 'likes')">Me gusta</div>
+                        </div>
+                        <div style="padding:0 12px;">${tabHtml}</div>
+                    </div>
+                </div>`;
+        }
+
+        async function openNotifInbox() {
+            if (!currentState) return;
+            await fetch("/api/notifications/mark_read", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({kind: "mentions"}) });
+            const seenReact = JSON.parse(localStorage.getItem("busco_seen_react") || "[]");
+            const allReactIds = (currentState.received_reactions || []).map(r => r.id);
+            localStorage.setItem("busco_seen_react", JSON.stringify([...new Set([...seenReact, ...allReactIds])]));
+            const bReact = document.getElementById("bubble-reactions");
+            bReact.innerText = "0"; bReact.classList.remove("show");
+
+            const titleEl = document.getElementById("tray-title");
+            const bodyEl = document.getElementById("tray-body");
+            titleEl.innerText = "Notificaciones";
+            const mentions = currentState.mention_notifs || [];
+            const reacts = currentState.received_reactions || [];
+
+            const mentionHtml = mentions.map(n => `
+                <div class="comment-item" style="cursor:pointer; border-left:3px solid #38bdf8;" onclick="goBackNav(); jumpToPost(${n.post_id});">
+                    <b>@${n.actor_username}</b> te mencionó en un comentario: "${renderRealTokens(n.body)}"
+                </div>`).join("");
+            const reactHtml = reacts.map(r => {
+                const em = REAL_EMOJIS[r.reaction] || REAL_EMOJIS.love;
+                return `<div class="comment-item" style="cursor:pointer;" onclick="goBackNav(); jumpToPost(${r.post_id});"><b>@${r.actor_username}</b> reaccionó con <span class="ico-svg" style="width:14px;height:14px;vertical-align:middle;">${em.svg}</span> a tu post: "${renderRealTokens((r.post_preview || "").slice(0, 45))}"</div>`;
+            }).join("");
+
+            bodyEl.innerHTML = (mentionHtml + reactHtml) || `<div style="font-size:0.8rem; color:var(--text-muted);">Aún no tienes notificaciones nuevas.</div>`;
+            document.getElementById("tray-modal").style.display = "flex";
+            pushNavState("modal:tray");
+        }
+
+        function jumpToPost(postId) {
+            const tabs = document.querySelectorAll(".nav-tab");
+            switchTab("feed", tabs[0] || null);
+            setTimeout(() => {
+                const el = document.getElementById(`post-${postId}`);
+                if (el) {
+                    el.scrollIntoView({ behavior: "smooth", block: "center" });
+                    el.style.boxShadow = "0 0 0 2px #ffd700";
+                    setTimeout(() => { el.style.boxShadow = ""; }, 1800);
+                }
+            }, 120);
         }
 
         async function acceptFriendReq(reqId) {
@@ -3401,290 +3707,157 @@ HTML_TEMPLATE = r"""
         }
 
         function openSearchModal() {
+            document.getElementById("search-query").value = "";
+            document.getElementById("search-results").innerHTML = `<div style="font-size:0.8rem; color:var(--text-muted);">Escribe para buscar usuarios o publicaciones.</div>`;
             document.getElementById("search-modal").style.display = "flex";
             pushNavState("modal:search");
-            runSearchFilter();
         }
-        function closeSearchModal() { document.getElementById("search-modal").style.display = "none"; }
+
         function runSearchFilter() {
             if (!currentState) return;
-            const flt = document.getElementById("search-filter").value;
             const q = document.getElementById("search-query").value.trim().toLowerCase();
-            const resBox = document.getElementById("search-results");
+            const filter = document.getElementById("search-filter").value;
+            const box = document.getElementById("search-results");
+            if (!q) { box.innerHTML = `<div style="font-size:0.8rem; color:var(--text-muted);">Escribe para buscar...</div>`; return; }
             let html = "";
-
-            if (flt === "all" || flt === "users") {
-                const matchedUsers = (currentState.other_users || []).filter(u =>
-                    !q || u.username.toLowerCase().includes(q) || u.full_name.toLowerCase().includes(q)
-                );
-                html += matchedUsers.map(u => `
-                    <div class="comment-item" style="display:flex; justify-content:space-between; align-items:center;">
-                        <div style="cursor:pointer;" onclick="closeSearchModal(); openUserProfile(${u.id});"><b>${u.full_name}</b> <span style="color:#ffd700;">@${u.username}</span></div>
-                        <button type="button" class="gold-btn" onclick="closeSearchModal(); openChat(${u.id}, '${u.full_name.replace(/'/g, "")}')">Chat</button>
-                    </div>
-                `).join("");
-            }
-
-            if (flt === "all" || flt === "posts") {
-                const matchedPosts = (currentState.posts || []).filter(p =>
-                    !q || (p.content || "").toLowerCase().includes(q) || p.username.toLowerCase().includes(q)
-                );
-                html += matchedPosts.map(p => `
-                    <div class="comment-item">
-                        <div style="font-weight:700; color:#ffd700;">@${p.username}</div>
-                        <div style="margin-top:3px;">${renderRealTokens(p.content || "[Foto]")}</div>
-                    </div>
-                `).join("");
-            }
-
-            resBox.innerHTML = html || `<div style="font-size:0.8rem; color:var(--text-muted);">Sin resultados.</div>`;
-        }
-
-        function togglePostOptions(e, postId) {
-            e.stopPropagation();
-            const menu = document.getElementById("opts-" + postId);
-            const btn = document.getElementById("gear-" + postId);
-            const wasOpen = menu && menu.classList.contains("show");
-            closeAllPostOptions();
-            if (!wasOpen && menu) {
-                menu.classList.add("show");
-                if (btn) btn.classList.add("open");
-            }
-        }
-        function closeAllPostOptions() {
-            document.querySelectorAll(".post-options-menu.show").forEach(m => m.classList.remove("show"));
-            document.querySelectorAll(".gear-btn.open").forEach(b => b.classList.remove("open"));
-        }
-        document.addEventListener("click", (e) => {
-            if (!e.target.closest(".post-options-wrap")) closeAllPostOptions();
-        });
-
-        function renderUserProfileContent(userId, tab = "posts") {
-            if (!currentState) return;
-            activeProfileUserId = userId;
-            activeProfileTab = tab;
-
-            let u = (currentState.other_users || []).find(x => x.id === userId);
-            if (!u && currentUser && currentUser.id === userId) u = currentUser;
-            if (!u) {
-                const post = (currentState.posts || []).find(p => p.user_id === userId);
-                if (post) {
-                    u = {
-                        id: post.user_id, full_name: post.full_name, username: post.username,
-                        role: post.role, avatar: post.avatar, province: post.province,
-                        municipality: post.municipality, is_online: post.is_online,
-                        joined_at: "", cover: "", friend_status: "none"
-                    };
+            if (filter === "all" || filter === "users") {
+                const uMatches = (currentState.other_users || []).filter(u => u.full_name.toLowerCase().includes(q) || u.username.toLowerCase().includes(q));
+                if (uMatches.length) {
+                    html += `<div style="font-size:0.74rem; color:#ffd700; margin-bottom:6px;">Usuarios</div>`;
+                    html += uMatches.map(u => `<div class="comment-item" style="display:flex; justify-content:space-between; align-items:center;"><div><b>${u.full_name}</b> <span style="color:#ffd700;">@${u.username}</span></div><button type="button" class="gold-btn" onclick="goBackNav(); openChat(${u.id}, '${u.full_name.replace(/'/g, "")}')">Chat</button></div>`).join("");
                 }
             }
-            if (!u) return;
-
-            const coverSrc = u.cover || "";
-            const avatarHtml = u.avatar ? `<img src="${u.avatar}" alt="">` : (u.full_name || "U").charAt(0);
-            const joined = u.joined_at || "Reciente";
-            const loc = [u.municipality, u.province].filter(Boolean).join(", ") || "—";
-            const friendLabel = u.friend_status === "friends" ? "Amigos" : (u.friend_status === "sent" ? "Solicitud enviada" : (u.friend_status === "incoming" ? "Aceptar" : "Seguir"));
-
-            const allUserPosts = (currentState.posts || []).filter(p => p.user_id === u.id);
-            const reposts = allUserPosts.filter(p => p.shared_from);
-            const replies = (currentState.replies_by_user && currentState.replies_by_user[u.id]) ? currentState.replies_by_user[u.id] : [];
-
-            let tabBodyHtml = "";
-            if (tab === "posts") {
-                tabBodyHtml = allUserPosts.length ? allUserPosts.map(p => `
-                    <div class="comment-item" style="margin-bottom:8px;">
-                        <div style="font-size:0.78rem; color:#9ca3af; margin-bottom:4px;">@${p.username}${p.shared_from ? ` • Reposteó de ${p.shared_from}` : ""}</div>
-                        <div>${renderRealTokens(p.content || "[Foto]")}</div>
-                        ${p.image_thumb ? `<img src="${p.image_thumb}" style="width:100%; max-height:130px; object-fit:cover; border-radius:10px; margin-top:6px;">` : ""}
-                    </div>
-                `).join("") : '<div style="color:var(--text-muted); font-size:0.82rem;">Sin publicaciones aún.</div>';
-            } else if (tab === "reposts") {
-                tabBodyHtml = reposts.length ? reposts.map(p => `
-                    <div class="comment-item" style="margin-bottom:8px;">
-                        <div style="font-size:0.76rem; color:#ffd700; margin-bottom:4px;">🔁 Reposteó de ${p.shared_from}</div>
-                        <div>${renderRealTokens(p.content || "[Foto]")}</div>
-                        ${p.image_thumb ? `<img src="${p.image_thumb}" style="width:100%; max-height:130px; object-fit:cover; border-radius:10px; margin-top:6px;">` : ""}
-                    </div>
-                `).join("") : '<div style="color:var(--text-muted); font-size:0.82rem;">Sin reposts todavía.</div>';
-            } else {
-                tabBodyHtml = replies.length ? replies.map(r => `
-                    <div class="comment-item" style="margin-bottom:8px;">
-                        <div style="font-size:0.75rem; color:#38bdf8; margin-bottom:3px;">Respondió en post de @${r.post_author || "usuario"}</div>
-                        <div>${renderRealTokens(r.body || "")}</div>
-                    </div>
-                `).join("") : '<div style="color:var(--text-muted); font-size:0.82rem;">Sin respuestas todavía.</div>';
+            if (filter === "all" || filter === "posts") {
+                const pMatches = (currentState.posts || []).filter(p => (p.content || "").toLowerCase().includes(q) || p.username.toLowerCase().includes(q));
+                if (pMatches.length) {
+                    html += `<div style="font-size:0.74rem; color:#ffd700; margin:8px 0 6px;">Publicaciones</div>`;
+                    html += pMatches.map(p => `<div class="comment-item"><b>@${p.username}:</b> ${renderRealTokens(p.content || "[Foto]")}</div>`).join("");
+                }
             }
-
-            const body = document.getElementById("user-profile-body");
-            body.innerHTML = `
-                <div class="card-box" style="padding:0; overflow:hidden;">
-                    ${coverSrc ? `<img class="up-cover" src="${coverSrc}">` : `<div class="up-cover"></div>`}
-                    <div class="up-avatar-row">
-                        <div class="up-avatar">${avatarHtml}</div>
-                        <div class="up-actions">
-                            ${u.id !== currentUser.id ? `<button type="button" class="up-btn" onclick="closeUserProfile(); openChat(${u.id}, '${(u.full_name || "").replace(/'/g, "")}')">Mensaje</button>` : ""}
-                            ${u.id !== currentUser.id ? `<button type="button" class="up-btn primary" onclick="${u.friend_status === 'incoming' ? `acceptFriendReq(${u.request_id || 0})` : (u.friend_status === 'none' ? `sendFriendReq(${u.id})` : 'void(0)')}">${friendLabel}</button>` : ""}
-                        </div>
-                    </div>
-                    <div class="up-info">
-                        <div class="up-name">${u.full_name || ""}${renderBadges(u.role || "Usuario")}</div>
-                        <div class="up-handle">@${u.username || ""}</div>
-                        <div class="up-meta">
-                            <span>📅 Se unió ${joined}</span>
-                            <span>📍 ${loc}</span>
-                            ${u.is_online ? '<span style="color:#22c55e;">● En línea</span>' : ''}
-                        </div>
-                        <div class="up-tabs">
-                            <div class="up-tab ${tab === 'posts' ? 'active' : ''}" onclick="renderUserProfileContent(${u.id}, 'posts')">Publicaciones (${allUserPosts.length})</div>
-                            <div class="up-tab ${tab === 'reposts' ? 'active' : ''}" onclick="renderUserProfileContent(${u.id}, 'reposts')">Reposts (${reposts.length})</div>
-                            <div class="up-tab ${tab === 'replies' ? 'active' : ''}" onclick="renderUserProfileContent(${u.id}, 'replies')">Respuestas (${replies.length})</div>
-                        </div>
-                        <div style="padding-top:10px; max-height:240px; overflow-y:auto;">
-                            ${tabBodyHtml}
-                        </div>
-                    </div>
-                </div>
-            `;
+            box.innerHTML = html || `<div style="font-size:0.8rem; color:var(--text-muted);">Sin resultados para "${q}".</div>`;
         }
 
-        function openUserProfile(userId) {
-            renderUserProfileContent(userId, "posts");
-            document.getElementById("user-profile-modal").style.display = "flex";
-            pushNavState("modal:user-profile");
-        }
-        function closeUserProfile() {
-            activeProfileUserId = null;
-            document.getElementById("user-profile-modal").style.display = "none";
-        }
-
-        function openNewMessagePicker() {
-            if (!currentState) return;
-            const titleEl = document.getElementById("tray-title");
-            const bodyEl = document.getElementById("tray-body");
-            titleEl.innerText = "Nuevo mensaje";
-            const users = currentState.other_users || [];
-            bodyEl.innerHTML = users.length ? users.map(u => `
-                <div class="comment-item" style="display:flex; justify-content:space-between; align-items:center; gap:8px; cursor:pointer;" onclick="closeTrayModal(); openChat(${u.id}, '${(u.full_name || "").replace(/'/g, "")}')">
-                    <div style="display:flex; align-items:center; gap:10px; min-width:0;">
-                        <div class="avatar-img" style="width:36px;height:36px;font-size:0.85rem;">${u.avatar ? `<img src="${u.avatar}" style="width:100%;height:100%;border-radius:50%;object-fit:cover;">` : (u.full_name || "?").charAt(0)}</div>
-                        <div style="min-width:0;">
-                            <div style="font-weight:700; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${u.full_name}</div>
-                            <div style="font-size:0.74rem; color:#ffd700;">@${u.username}</div>
-                        </div>
-                    </div>
-                    ${u.is_online ? '<span style="color:#22c55e; font-size:0.72rem;">En línea</span>' : ''}
-                </div>
-            `).join("") : `<div style="font-size:0.8rem; color:var(--text-muted);">No hay otros usuarios para escribir.</div>`;
-            document.getElementById("tray-modal").style.display = "flex";
-        }
-
-        function closeTrayModal() { document.getElementById("tray-modal").style.display = "none"; }
-
-        function handleChatPhoto(e) {
-            const file = e.target.files[0];
-            if (!file) return;
-            createThumbnailDataUrl(file, 560, 0.7, (thumb) => { pendingChatThumb = thumb; sendChatMessage(); });
-        }
-
-        async function openChat(userId, name) {
-            deletedConvPeerIds.delete(userId);
-            activeChatUserId = userId;
-            lastRenderedChatMsgs = [];
+        async function openChat(otherId, otherName) {
+            if (currentUser && otherId === currentUser.id) { alert("No puedes abrir un chat privado contigo mismo."); return; }
+            activeChatUserId = otherId; lastRenderedChatMsgs = [];
             document.getElementById("chat-messages").innerHTML = "";
-            document.getElementById("chat-with-title").innerText = "Chat con " + name;
+            document.getElementById("chat-with-title").innerText = `Chat con ${otherName}`;
             document.getElementById("chat-modal").style.display = "flex";
             pushNavState("modal:chat");
-            await fetch(`/api/chat/${userId}/open`, {method: "POST"});
+            await fetch(`/api/chat/${otherId}/open`, { method: "POST" });
             loadChatMessages();
         }
 
         async function closeChatForBoth() {
-            const target = activeChatUserId;
-            activeChatUserId = null;
-            lastRenderedChatMsgs = [];
-            document.getElementById("chat-modal").style.display = "none";
-            if (target) {
-                deletedConvPeerIds.add(target);
-                await fetch(`/api/chat/${target}/close_both`, {method: "POST"});
-            }
+            if (!activeChatUserId) return;
+            await fetch(`/api/chat/${activeChatUserId}/close_both`, { method: "POST" });
+            goBackNav();
         }
 
-        async function loadChatMessages() {
-            if (!activeChatUserId) return;
-            const peerId = activeChatUserId;
-            const res = await fetch(`/api/chat/${peerId}`);
-            const data = await res.json();
-            if (!data.ok || activeChatUserId !== peerId) return;
-
-            if (data.closed_by_other) {
-                activeChatUserId = null;
-                document.getElementById("chat-modal").style.display = "none";
-                return;
-            }
-
-            const msgs = data.messages || [];
-            if (msgs.length > 0) deletedConvPeerIds.delete(peerId);
-            lastRenderedChatMsgs = msgs;
-            const box = document.getElementById("chat-messages");
-            box.innerHTML = msgs.map(m => {
-                const rxHtml = Object.keys(m.reactions || {}).map(rk => {
-                    const svg = (REAL_EMOJIS[rk] || REAL_EMOJIS.love).svg;
-                    return `<span class="chat-rx-float"><span class="ico-svg">${svg}</span> ${m.reactions[rk]}</span>`;
-                }).join(" ");
-                return `
-                <div class="msg-bubble ${m.sender_id === currentUser.id ? 'msg-mine' : 'msg-theirs'}" style="position:relative;">
-                    ${m.body ? `<div>${renderRealTokens(m.body)}</div>` : ""}
-                    ${m.image_thumb ? `<img src="${m.image_thumb}" style="max-width:210px; border-radius:10px; margin-top:${m.body ? '6px' : '0'}; display:block;">` : ""}
-                    <div style="display:flex; flex-wrap:wrap; gap:4px; align-items:center; margin-top:4px;">
-                        ${rxHtml}
-                        <button type="button" class="chat-msg-react-btn" onclick="reactChatMessage(${m.id}, 'love')" title="Reaccionar">❤️</button>
-                        <button type="button" class="chat-msg-react-btn" onclick="reactChatMessage(${m.id}, 'fire')" title="Fuego">🔥</button>
-                        <button type="button" class="chat-msg-react-btn" onclick="deleteChatMessage(${m.id})" title="Eliminar mensaje">🗑️</button>
-                    </div>
-                </div>`;
-            }).join("");
-            box.scrollTop = box.scrollHeight;
+        function handleChatPhoto(e) {
+            const file = e.target.files[0];
+            if (!file) return;
+            createThumbnailDataUrl(file, 480, 0.7, (thumb) => { pendingChatThumb = thumb; sendChatMessage(); });
         }
 
         async function sendChatMessage() {
-            const input = document.getElementById("chat-input");
-            const body = input.value.trim();
-            if (!body && !pendingChatThumb) return;
             if (!activeChatUserId) return;
-
-            const peerId = activeChatUserId;
-            deletedConvPeerIds.delete(peerId);
-            const payload = { body, image_thumb: pendingChatThumb };
-            input.value = ""; document.getElementById("chat-photo-input").value = ""; pendingChatThumb = "";
-
-            await fetch(`/api/chat/${peerId}`, { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(payload) });
-            playRealtimeSound("message");
+            const inp = document.getElementById("chat-input");
+            const body = inp.value.trim();
+            if (!body && !pendingChatThumb) return;
+            await fetch(`/api/chat/${activeChatUserId}`, {
+                method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({ body, image_thumb: pendingChatThumb })
+            });
+            inp.value = ""; pendingChatThumb = ""; document.getElementById("chat-photo-input").value = "";
             loadChatMessages();
-            refreshState();
+        }
+
+        function renderChatBubble(m) {
+            const mine = m.sender_id === currentUser.id;
+            const rxEntries = Object.entries(m.reactions || {});
+            const rxBadges = rxEntries.map(([k, cnt]) => {
+                const em = REAL_EMOJIS[k] || REAL_EMOJIS.love;
+                return `<span class="chat-rx-float"><span class="ico-svg" style="width:13px;height:13px;">${em.svg}</span>${cnt > 1 ? `<b>${cnt}</b>` : ""}</span>`;
+            }).join(" ");
+            return `
+                <div class="msg-bubble ${mine ? 'msg-mine' : 'msg-theirs'}" id="msg-item-${m.id}" style="position:relative;">
+                    ${m.body ? `<div>${renderRealTokens(m.body)}</div>` : ""}
+                    ${m.image_thumb ? `<img src="${m.image_thumb}" style="max-width:190px; border-radius:10px; margin-top:4px; display:block;">` : ""}
+                    <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-top:4px;">
+                        <div style="display:flex;flex-wrap:wrap;gap:3px;">${rxBadges}</div>
+                        <button type="button" class="chat-msg-react-btn" onclick="reactToChatMsg(${m.id}, 'love')" title="Reaccionar">
+                            <span class="ico-svg" style="width:13px;height:13px;">${REAL_EMOJIS.love.svg}</span>
+                        </button>
+                    </div>
+                </div>`;
+        }
+
+        async function reactToChatMsg(msgId, reaction) {
+            const el = document.getElementById(`msg-item-${msgId}`);
+            if (el) { el.classList.remove("react-pop"); void el.offsetWidth; el.classList.add("react-pop"); }
+            await fetch(`/api/messages/${msgId}/react`, {
+                method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({reaction})
+            });
+            setTimeout(loadChatMessages, 180);
+        }
+
+        async function loadChatMessages() {
+            if (!activeChatUserId || !currentUser) return;
+            const targetPeer = activeChatUserId;
+            const res = await fetch(`/api/chat/${targetPeer}`);
+            const data = await res.json();
+            if (!data.ok || activeChatUserId !== targetPeer) return;
+            const box = document.getElementById("chat-messages");
+            const msgs = data.messages || [];
+            if (data.closed_by_other && msgs.length === 0) {
+                activeChatUserId = null; lastRenderedChatMsgs = []; goBackNav();
+                alert("La otra persona cerró el chat."); return;
+            }
+            const sig = JSON.stringify(msgs.map(x => [x.id, x.body, x.reactions]));
+            const prevSig = JSON.stringify(lastRenderedChatMsgs.map(x => [x.id, x.body, x.reactions]));
+            if (sig !== prevSig) {
+                lastRenderedChatMsgs = msgs;
+                box.innerHTML = msgs.map(renderChatBubble).join("");
+                box.scrollTop = box.scrollHeight;
+            }
         }
 
         function toggleDrawer(open) {
             document.getElementById("drawer-backdrop").style.display = open ? "block" : "none";
             document.getElementById("drawer-panel").classList.toggle("open", open);
-            if (open) pushNavState("modal:drawer");
+            if (open) pushNavState("drawer");
         }
         function switchTabFromDrawer(tabName) {
-            document.getElementById("drawer-backdrop").style.display = "none";
-            document.getElementById("drawer-panel").classList.remove("open");
+            toggleDrawer(false);
             const tabs = document.querySelectorAll(".nav-tab");
             const idx = tabName === "feed" ? 0 : (tabName === "users" ? 1 : (tabName === "profile" ? 2 : -1));
             switchTab(tabName, idx >= 0 ? tabs[idx] : null);
         }
-        function switchTab(tabName, el, recordHistory = true) {
+        function switchTab(tabName, tabEl, pushHistory = true) {
             document.querySelectorAll(".view-section").forEach(s => s.classList.remove("active"));
-            document.getElementById("view-" + tabName).classList.add("active");
-            document.getElementById("home-top-extras").classList.toggle("visible", tabName === "feed");
+            const targetSec = document.getElementById(`view-${tabName}`);
+            if (targetSec) targetSec.classList.add("active");
             document.querySelectorAll(".nav-tab").forEach(t => t.classList.remove("active"));
-            if (el) el.classList.add("active");
-            if (recordHistory) pushNavState("tab:" + tabName);
+            if (tabEl) tabEl.classList.add("active");
+            const extras = document.getElementById("home-top-extras");
+            if (extras) extras.classList.toggle("visible", tabName === "feed");
+            if (pushHistory) pushNavState("tab:" + tabName);
         }
+        function togglePostOptions(e, postId) {
+            e.stopPropagation();
+            const menu = document.getElementById(`opts-${postId}`);
+            const btn = document.getElementById(`gear-${postId}`);
+            const wasOpen = menu && menu.classList.contains("show");
+            closeAllPostOptions();
+            if (!wasOpen && menu) { menu.classList.add("show"); if (btn) btn.classList.add("open"); }
+        }
+        function closeAllPostOptions() {
+            document.querySelectorAll(".post-options-menu.show").forEach(m => m.classList.remove("show"));
+            document.querySelectorAll(".gear-btn.open").forEach(b => b.classList.remove("open"));
+        }
+        document.addEventListener("click", () => closeAllPostOptions());
 
-        (async () => {
+        (async function boot() {
             const res = await fetch("/api/state");
             const data = await res.json();
             if (data.logged_in) enterApp();
@@ -3695,32 +3868,31 @@ HTML_TEMPLATE = r"""
 """
 
 
-def _launch_browser_and_background_pydroid(url: str = "http://127.0.0.1:5000"):
-    if os.environ.get("NO_AUTO_BROWSER") == "1":
-        return
-    time.sleep(1.1)
-    try:
-        webbrowser.open(url)
-    except Exception:
-        pass
-
-    if os.path.exists("/system/bin/am"):
-        try:
-            subprocess.Popen(
-                ["am", "start", "-a", "android.intent.action.VIEW", "-d", url],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-        except Exception:
-            pass
+def find_free_port(start_port=5000):
+    import socket
+    port = start_port
+    while port < 5100:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            if s.connect_ex(("127.0.0.1", port)) != 0:
+                return port
+        port += 1
+    return start_port
 
 
 if __name__ == "__main__":
-    port = int(os.environ.get("PORT", 5000))
-    if os.environ.get("NO_AUTO_BROWSER") != "1":
-        threading.Thread(
-            target=_launch_browser_and_background_pydroid,
-            args=(f"http://127.0.0.1:{port}",),
-            daemon=True,
-        ).start()
+    env_port = os.environ.get("PORT")
+    port = int(env_port) if env_port else find_free_port(5000)
+
+    if not env_port and os.environ.get("WERKZEUG_RUN_MAIN") != "true":
+        url = f"http://127.0.0.1:{port}"
+        print(f"\n🚀 Busco activo en: {url}\n")
+        try:
+            subprocess.Popen(["am", "start", "-a", "android.intent.action.VIEW", "-d", url],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception:
+            try:
+                webbrowser.open(url)
+            except Exception:
+                pass
+
     app.run(host="0.0.0.0", port=port, debug=False)
