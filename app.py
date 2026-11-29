@@ -12,12 +12,12 @@ from datetime import datetime, timedelta
 from flask import Flask, request, jsonify, session, render_template_string
 
 app = Flask(__name__)
-app.secret_key = os.environ.get("SECRET_KEY", "busco_secret_key_luisernesto95_v8_lowram")
+app.secret_key = os.environ.get("SECRET_KEY", "busco_secret_key_luisernesto95_v9_lowram")
 app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
 app.config["SESSION_COOKIE_HTTPONLY"] = True
 
 DEFAULT_BASE_DIR = "/storage/emulated/0/Download" if os.path.exists("/storage/emulated/0/Download") else "."
-DB_NAME = os.environ.get("DB_PATH") or os.path.join(DEFAULT_BASE_DIR, "busco_v8.db")
+DB_NAME = os.environ.get("DB_PATH") or os.path.join(DEFAULT_BASE_DIR, "busco_v9.db")
 os.makedirs(os.path.dirname(os.path.abspath(DB_NAME)), exist_ok=True)
 
 # ================= CONFIGURACIÓN IA (TECHDEV) =================
@@ -120,11 +120,17 @@ def init_db():
         user_id INTEGER NOT NULL,
         content TEXT NOT NULL,
         image_thumb TEXT DEFAULT '',
+        image_fit TEXT DEFAULT 'fit',
         shared_from TEXT DEFAULT '',
         likes INTEGER DEFAULT 0,
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
         FOREIGN KEY(user_id) REFERENCES users(id)
     )''')
+
+    try:
+        c.execute("ALTER TABLE posts ADD COLUMN image_fit TEXT DEFAULT 'fit'")
+    except Exception:
+        pass
 
     c.execute('''CREATE TABLE IF NOT EXISTS post_views (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -175,10 +181,16 @@ def init_db():
         user_id INTEGER NOT NULL,
         text_content TEXT,
         image_data TEXT,
+        image_fit TEXT DEFAULT 'fit',
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
         expires_at TIMESTAMP NOT NULL,
         FOREIGN KEY(user_id) REFERENCES users(id)
     )''')
+
+    try:
+        c.execute("ALTER TABLE stories ADD COLUMN image_fit TEXT DEFAULT 'fit'")
+    except Exception:
+        pass
 
     c.execute('''CREATE TABLE IF NOT EXISTS story_views (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -254,8 +266,8 @@ def init_db():
             ("ঔ𝕷𝖚𝖎𝖘 𝕰𝖗𝖓𝖊𝖘𝖙𝖔ツ", "luisernesto95", admin_email, "Luisito1995*",
              "Administrador", "Masculino", 31, "La Habana", "Plaza de la Revolución", "28 nov. 2026", now_iso))
         admin_id = c.lastrowid
-        c.execute('''INSERT INTO posts (user_id, content, likes)
-                     VALUES (?, ?, ?)''',
+        c.execute('''INSERT INTO posts (user_id, content, image_fit, likes)
+                     VALUES (?, ?, 'fit', ?)''',
                   (admin_id, "Bienvenido a Busco. Publica libremente, reacciona, guarda tus posts favoritos y usa el chat privado.", 1))
     else:
         c.execute('''UPDATE users
@@ -352,6 +364,7 @@ def register():
         conn.commit()
         session.clear()
         session["user_id"] = cur.lastrowid
+        session.permanent = True
         return jsonify({"ok": True})
     except sqlite3.IntegrityError:
         return jsonify({"ok": False, "error": "El correo o @usuario ya está registrado."}), 400
@@ -396,6 +409,7 @@ def login():
 
         session.clear()
         session["user_id"] = user["id"]
+        session.permanent = True
         return jsonify({"ok": True})
     finally:
         conn.close()
@@ -502,6 +516,7 @@ def get_state():
         stories = []
         for r in stories_rows:
             sd = dict(r)
+            sd["image_fit"] = sd.get("image_fit") or "fit"
             v_list = viewers_by_story.get(sd["id"], [])
             sd["viewers"] = v_list
             sd["views_count"] = len(v_list)
@@ -513,7 +528,16 @@ def get_state():
                                      FROM posts p JOIN users u ON p.user_id = u.id
                                      WHERE u.banned = 0
                                      ORDER BY p.created_at DESC''').fetchall()
-        p_views_map = {r["post_id"]: r["cnt"] for r in conn.execute("SELECT post_id, COUNT(*) as cnt FROM post_views GROUP BY post_id").fetchall()}
+
+        p_viewers_rows = conn.execute('''SELECT pv.post_id, pv.user_id, pv.viewed_at,
+                                                 u.full_name, u.username, u.avatar, u.role
+                                          FROM post_views pv
+                                          JOIN users u ON pv.user_id = u.id
+                                          WHERE u.banned = 0
+                                          ORDER BY pv.viewed_at DESC''').fetchall()
+        viewers_by_post = {}
+        for pvr in p_viewers_rows:
+            viewers_by_post.setdefault(pvr["post_id"], []).append(dict(pvr))
 
         all_comments = conn.execute('''SELECT c.*, u.full_name, u.username, u.role, u.avatar,
                                               p.content as post_content, pu.username as post_author
@@ -586,8 +610,11 @@ def get_state():
         posts = []
         for r in posts_rows:
             p = dict(r)
+            p["image_fit"] = p.get("image_fit") or "fit"
             p["is_online"] = (p["last_seen"] or "") >= cutoff
-            p["views_count"] = p_views_map.get(p["id"], 0)
+            p_viewers = viewers_by_post.get(p["id"], [])
+            p["viewers"] = p_viewers
+            p["views_count"] = len(p_viewers)
             p["comments"] = comments_by_post.get(p["id"], [])
             p["reactions"] = reactions_by_post.get(p["id"], {})
             p["my_reaction"] = my_reactions.get(p["id"], "")
@@ -618,7 +645,10 @@ def view_post(post_id):
         return jsonify({"ok": False}), 401
     conn = get_db()
     try:
-        conn.execute("INSERT OR IGNORE INTO post_views (post_id, user_id) VALUES (?, ?)", (post_id, uid))
+        conn.execute('''INSERT INTO post_views (post_id, user_id, viewed_at)
+                        VALUES (?, ?, ?)
+                        ON CONFLICT(post_id, user_id) DO UPDATE SET viewed_at = excluded.viewed_at''',
+                     (post_id, uid, datetime.utcnow().isoformat()))
         conn.commit()
         cnt = conn.execute("SELECT COUNT(*) as c FROM post_views WHERE post_id = ?", (post_id,)).fetchone()["c"]
         return jsonify({"ok": True, "views_count": cnt})
@@ -685,6 +715,7 @@ def create_story():
     data = request.json or {}
     text_c = (data.get("text_content") or "").strip()
     img_d = data.get("image_data") or ""
+    img_fit = data.get("image_fit") if data.get("image_fit") in ("fit", "cover") else "fit"
     if not text_c and not img_d:
         return jsonify({"ok": False, "error": "Escribe algo o elige una foto para tu estado."}), 400
     now = datetime.utcnow()
@@ -692,9 +723,9 @@ def create_story():
     conn = get_db()
     try:
         purge_expired_stories(conn)
-        conn.execute('''INSERT INTO stories (user_id, text_content, image_data, created_at, expires_at)
-                        VALUES (?, ?, ?, ?, ?)''',
-                     (uid, text_c, img_d, now.isoformat(), expires.isoformat()))
+        conn.execute('''INSERT INTO stories (user_id, text_content, image_data, image_fit, created_at, expires_at)
+                        VALUES (?, ?, ?, ?, ?, ?)''',
+                     (uid, text_c, img_d, img_fit, now.isoformat(), expires.isoformat()))
         conn.commit()
         return jsonify({"ok": True})
     finally:
@@ -941,13 +972,14 @@ def create_post():
     data = request.json or {}
     content = (data.get("content") or "").strip()
     image_thumb = data.get("image_thumb") or ""
+    image_fit = data.get("image_fit") if data.get("image_fit") in ("fit", "cover") else "fit"
     shared_from = (data.get("shared_from") or "").strip()
     if not content and not image_thumb and not shared_from:
         return jsonify({"ok": False, "error": "Escribe algo o adjunta una foto."}), 400
     conn = get_db()
     try:
-        conn.execute('''INSERT INTO posts (user_id, content, image_thumb, shared_from, likes)
-                        VALUES (?, ?, ?, ?, 0)''', (uid, content, image_thumb, shared_from))
+        conn.execute('''INSERT INTO posts (user_id, content, image_thumb, image_fit, shared_from, likes)
+                        VALUES (?, ?, ?, ?, ?, 0)''', (uid, content, image_thumb, image_fit, shared_from))
         conn.commit()
         return jsonify({"ok": True})
     finally:
@@ -967,8 +999,9 @@ def repost_post(post_id):
         if not orig:
             return jsonify({"ok": False, "error": "Publicación no encontrada."}), 404
         tag = f"@{orig['author_username']}"
-        conn.execute('''INSERT INTO posts (user_id, content, image_thumb, shared_from, likes)
-                        VALUES (?, ?, ?, ?, 0)''', (uid, orig["content"] or "", orig["image_thumb"] or "", tag))
+        conn.execute('''INSERT INTO posts (user_id, content, image_thumb, image_fit, shared_from, likes)
+                        VALUES (?, ?, ?, ?, ?, 0)''',
+                     (uid, orig["content"] or "", orig["image_thumb"] or "", orig["image_fit"] or "fit", tag))
         conn.commit()
         return jsonify({"ok": True})
     finally:
@@ -1199,7 +1232,8 @@ HTML_TEMPLATE = r"""
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-    <title>Busco</title>
+    <title>Busco 🔎</title>
+    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='14' cy='14' r='8.5' fill='none' stroke='%23ffd700' stroke-width='3.2'/%3E%3Ccircle cx='14' cy='14' r='5' fill='%2338bdf8' fill-opacity='0.28'/%3E%3Cpath d='M20.5 20.5L28 28' stroke='%23ff5e7e' stroke-width='3.6' stroke-linecap='round'/%3E%3C/svg%3E">
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700;800&display=swap" rel="stylesheet">
     <style>
         :root {
@@ -1220,20 +1254,50 @@ HTML_TEMPLATE = r"""
         .ico-svg { display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; }
         .ico-svg svg { width: 100%; height: 100%; display: block; }
 
+        /* Reacciones animadas estilo Facebook */
+        .fb-react-emoji {
+            display: inline-flex; align-items: center; justify-content: center;
+            width: 20px; height: 20px; transition: transform 0.22s cubic-bezier(0.34, 1.56, 0.64, 1);
+        }
+        .fb-react-emoji svg { width: 100%; height: 100%; }
+        .fb-react-burst { animation: fbBurstPop 0.52s cubic-bezier(0.34, 1.56, 0.64, 1); }
+        @keyframes fbBurstPop {
+            0% { transform: scale(0.6) rotate(-10deg); }
+            45% { transform: scale(1.48) rotate(8deg); }
+            75% { transform: scale(0.92) rotate(-4deg); }
+            100% { transform: scale(1) rotate(0deg); }
+        }
+        .fb-picker-popover {
+            display: none; position: fixed; z-index: 720;
+            background: #171820; border: 1px solid rgba(255, 215, 0, 0.35);
+            border-radius: 999px; padding: 6px 10px; gap: 8px; align-items: center;
+            box-shadow: 0 10px 26px rgba(0, 0, 0, 0.55);
+            animation: pickerRise 0.18s ease-out;
+        }
+        .fb-picker-popover.open { display: inline-flex; }
+        @keyframes pickerRise { from { opacity: 0; transform: translateY(8px) scale(0.9); } to { opacity: 1; transform: translateY(0) scale(1); } }
+        .fb-picker-btn {
+            background: none; border: none; cursor: pointer; padding: 3px;
+            border-radius: 50%; display: inline-flex; align-items: center; justify-content: center;
+            transition: transform 0.18s cubic-bezier(0.34, 1.56, 0.64, 1);
+        }
+        .fb-picker-btn:hover, .fb-picker-btn:active { transform: scale(1.35) translateY(-3px); }
+
+        /* Sin sombras negras en Administrador */
         .badge-group { display: inline-flex; align-items: center; gap: 4px; vertical-align: middle; margin-left: 5px; }
         .role-pill {
             display: inline-flex; align-items: center; gap: 5px; padding: 4px 11px;
             border-radius: 999px; font-size: 0.72rem; font-weight: 800; margin-top: 5px;
-            position: relative; overflow: hidden;
+            position: relative; overflow: hidden; box-shadow: none;
         }
         .role-admin {
-            background: linear-gradient(120deg, rgba(14,165,233,0.28), rgba(250,204,21,0.22), rgba(14,165,233,0.28));
-            background-size: 200% 200%;
+            background: linear-gradient(120deg, rgba(14,165,233,0.28), rgba(250,204,21,0.24), rgba(56,189,248,0.28));
+            background-size: 220% 220%;
             border: 1px solid #38bdf8; color: #e0f2fe;
-            animation: roleShift 4s linear infinite;
+            animation: roleShift 3.6s ease infinite;
         }
         .role-collab {
-            background: linear-gradient(120deg, rgba(234,179,8,0.28), rgba(255,94,126,0.18), rgba(234,179,8,0.28));
+            background: linear-gradient(120deg, rgba(234,179,8,0.28), rgba(251,191,36,0.22), rgba(234,179,8,0.28));
             background-size: 200% 200%;
             border: 1px solid #ffd700; color: #fef08a;
             animation: roleShift 4s linear infinite;
@@ -1243,8 +1307,21 @@ HTML_TEMPLATE = r"""
         }
         @keyframes roleShift { 0% { background-position: 0% 50%; } 50% { background-position: 100% 50%; } 100% { background-position: 0% 50%; } }
 
-        .react-pop { animation: reactPopAnim 0.45s cubic-bezier(0.34, 1.56, 0.64, 1); }
-        @keyframes reactPopAnim { 0% { transform: scale(0.75); } 55% { transform: scale(1.38) rotate(-8deg); } 100% { transform: scale(1) rotate(0deg); } }
+        .role-anim-label {
+            font-size: 0.7rem; font-weight: 800; letter-spacing: 0.3px;
+            background: linear-gradient(90deg, #ffd700, #ffffff, #38bdf8, #ffd700);
+            background-size: 220% auto; -webkit-background-clip: text; -webkit-text-fill-color: transparent;
+            animation: shineText 2.8s linear infinite; margin-right: 3px;
+        }
+        .role-collab-label {
+            background: linear-gradient(90deg, #eab308, #fff, #fbbf24, #eab308);
+            background-size: 200% auto; -webkit-background-clip: text; -webkit-text-fill-color: transparent;
+        }
+        .crown-real {
+            display: inline-flex;
+            animation: crownGleam 2.8s ease-in-out infinite;
+        }
+        @keyframes crownGleam { 0%, 100% { transform: translateY(0) scale(1); } 50% { transform: translateY(-1.5px) scale(1.08); } }
 
         .busco-brand-header { text-align: center; margin-bottom: 18px; z-index: 20; position: relative; }
         .busco-title {
@@ -1314,7 +1391,6 @@ HTML_TEMPLATE = r"""
             position: relative; overflow: hidden;
             background: linear-gradient(145deg, rgba(65, 52, 26, 0.72) 0%, rgba(18, 16, 12, 0.92) 100%);
             border: 1.5px solid #d4af37;
-            box-shadow: 0 3px 12px rgba(0, 0, 0, 0.55), inset 0 1px 1px rgba(255, 238, 170, 0.5);
             color: #fff7d6; border-radius: 999px; padding: 7px 13px; font-weight: 600; font-size: 0.78rem;
             cursor: pointer; display: inline-flex; align-items: center; justify-content: center; gap: 5px;
         }
@@ -1328,7 +1404,7 @@ HTML_TEMPLATE = r"""
         }
         @keyframes pulseGreen { 0%, 100% { transform: scale(0.92); opacity: 1; } 50% { transform: scale(1.15); opacity: 0.65; } }
 
-        #app-container { width: 100%; max-width: 480px; margin: 0 auto; padding-bottom: 112px; display: none; }
+        #app-container { width: 100%; max-width: 480px; margin: 0 auto; padding-bottom: 104px; display: none; }
 
         .top-bar {
             display: flex; align-items: center; justify-content: space-between; padding: 10px 14px;
@@ -1350,17 +1426,17 @@ HTML_TEMPLATE = r"""
         .notif-bubble.show { display: inline-flex; }
 
         .app-busco-title {
-            font-weight: 800; font-size: 1.15rem; letter-spacing: 0.6px;
-            background: linear-gradient(90deg, #ffd700, #ffffff, #38bdf8, #ff5e7e, #ffd700);
-            background-size: 260% auto;
+            font-weight: 800; font-size: 1.22rem; letter-spacing: 0.7px;
+            background: linear-gradient(90deg, #ffd700, #ffffff, #38bdf8, #ff5e7e, #22c55e, #ffd700);
+            background-size: 280% auto;
             -webkit-background-clip: text; -webkit-text-fill-color: transparent;
-            animation: shineText 3.6s linear infinite, floatTitle 2.8s ease-in-out infinite;
+            animation: shineText 3.2s linear infinite, buscoPulseTitle 2.4s ease-in-out infinite;
             display: inline-block;
         }
+        @keyframes buscoPulseTitle { 0%, 100% { transform: translateY(0) scale(1); } 50% { transform: translateY(-2px) scale(1.04); } }
         .app-search-lens {
-            display: inline-flex; width: 18px; height: 18px; vertical-align: middle;
-            animation: detectiveScan 2.2s ease-in-out infinite;
-            filter: drop-shadow(0 0 4px rgba(56,189,248,0.55));
+            display: inline-flex; width: 19px; height: 19px; vertical-align: middle;
+            animation: detectiveScan 2s ease-in-out infinite;
         }
 
         .post-options-wrap { position: relative; flex-shrink: 0; }
@@ -1374,7 +1450,7 @@ HTML_TEMPLATE = r"""
         .post-options-menu {
             display: none; position: absolute; top: 36px; right: 0; z-index: 40;
             min-width: 185px; background: #121218; border: 1px solid rgba(212,175,55,0.35);
-            border-radius: 14px; box-shadow: 0 10px 28px rgba(0,0,0,0.55); overflow: hidden;
+            border-radius: 14px; overflow: hidden;
             animation: menuFadeIn 0.18s ease;
         }
         .post-options-menu.show { display: block; }
@@ -1401,6 +1477,20 @@ HTML_TEMPLATE = r"""
         .action-btn .act-ico { width: 20px; height: 20px; display: inline-flex; }
         .action-btn .act-ico svg { width: 100%; height: 100%; }
         .action-count { font-size: 0.75rem; color: #9ca3af; min-width: 10px; }
+
+        .media-preview-box {
+            position: relative; width: 100%; height: 195px; border-radius: 12px;
+            overflow: hidden; background: var(--surface-soft); margin-bottom: 10px;
+            border: 1px solid rgba(212, 175, 55, 0.25); display: none;
+        }
+        .media-preview-box img { width: 100%; height: 100%; display: block; }
+        .fit-contain { object-fit: contain !important; background: #090a0f; }
+        .fit-cover { object-fit: cover !important; }
+
+        .fit-toggle-row {
+            display: flex; align-items: center; justify-content: space-between; gap: 8px;
+            margin-bottom: 10px; font-size: 0.76rem; color: var(--text-muted);
+        }
 
         .share-sheet-backdrop {
             display: none; position: fixed; inset: 0; background: rgba(0, 0, 0, 0.72);
@@ -1454,23 +1544,6 @@ HTML_TEMPLATE = r"""
         .up-tab { flex: 1; text-align: center; padding: 10px 4px; font-size: 0.82rem; color: #9ca3af; cursor: pointer; border-bottom: 2px solid transparent; }
         .up-tab.active { color: #fff; border-bottom-color: #ffd700; font-weight: 700; }
 
-        .role-anim-label {
-            font-size: 0.68rem; font-weight: 800; letter-spacing: 0.3px;
-            background: linear-gradient(90deg, #ffd700, #fff, #38bdf8, #ffd700);
-            background-size: 200% auto; -webkit-background-clip: text; -webkit-text-fill-color: transparent;
-            animation: shineText 2.8s linear infinite; margin-right: 3px;
-        }
-        .role-collab-label {
-            background: linear-gradient(90deg, #eab308, #fff, #fbbf24, #eab308);
-            background-size: 200% auto; -webkit-background-clip: text; -webkit-text-fill-color: transparent;
-        }
-        .crown-real {
-            display: inline-flex;
-            filter: drop-shadow(0 0 4px rgba(255, 215, 0, 0.65)) drop-shadow(0 2px 3px rgba(0, 0, 0, 0.65));
-            animation: crownGleam 3.2s ease-in-out infinite;
-        }
-        @keyframes crownGleam { 0%, 100% { transform: translateY(0) scale(1); } 50% { transform: translateY(-1px) scale(1.06); } }
-
         .msg-inbox {
             position: fixed; inset: 0; background: #000; z-index: 560;
             display: none; flex-direction: column; max-width: 480px; margin: 0 auto;
@@ -1497,15 +1570,15 @@ HTML_TEMPLATE = r"""
         }
 
         .chat-msg-react-btn {
-            background: none; border: none; color: #9ca3af; font-size: 0.78rem; cursor: pointer;
-            margin-top: 4px; padding: 2px 6px; border-radius: 8px;
+            background: rgba(255,255,255,0.08); border: none; color: #e5e7eb;
+            cursor: pointer; margin-top: 4px; padding: 3px 7px; border-radius: 999px;
+            display: inline-flex; align-items: center; gap: 4px; font-size: 0.72rem;
         }
-        .chat-msg-react-btn:hover { color: #ffd700; background: rgba(255,255,255,0.06); }
+        .chat-msg-react-btn:hover { background: rgba(255,215,0,0.2); }
         .chat-rx-float {
-            display: inline-flex; align-items: center; gap: 2px; font-size: 0.78rem;
-            background: rgba(0,0,0,0.45); border-radius: 999px; padding: 2px 6px; margin-top: 4px;
+            display: inline-flex; align-items: center; gap: 3px; font-size: 0.76rem;
+            background: rgba(0,0,0,0.35); border-radius: 999px; padding: 2px 7px; margin-top: 4px;
         }
-        .chat-rx-float .ico-svg { width: 14px; height: 14px; animation: reactPopAnim 0.5s ease; }
 
         .auth-creator { margin-top: 18px; text-align: center; font-size: 0.86rem; font-weight: 700; position: relative; z-index: 20; }
         .auth-creator .creator-text {
@@ -1517,7 +1590,6 @@ HTML_TEMPLATE = r"""
         #home-top-extras { display: none; }
         #home-top-extras.visible { display: block; }
 
-        /* ================= ESTADOS MÓVILES CON ÍCONOS VECTORIALES ================= */
         .stories-row { display: flex; gap: 13px; overflow-x: auto; padding: 12px 14px; scrollbar-width: none; border-bottom: 1px solid rgba(255,255,255,0.07); align-items: flex-start; }
         .stories-row::-webkit-scrollbar { display: none; }
         .story-circle-item { display: flex; flex-direction: column; align-items: center; width: 68px; position: relative; cursor: pointer; flex-shrink: 0; }
@@ -1608,7 +1680,9 @@ HTML_TEMPLATE = r"""
             background: var(--surface-soft); border: 1px solid rgba(255,255,255,0.12);
             color: var(--text-main); border-radius: 999px; padding: 5px 10px; font-size: 0.75rem;
             cursor: pointer; display: inline-flex; align-items: center; gap: 5px;
+            transition: transform 0.16s ease;
         }
+        .react-chip:active { transform: scale(1.18); }
 
         .comments-panel { margin-top: 10px; padding-top: 10px; border-top: 1px solid rgba(255,255,255,0.07); }
         .comment-item { background: var(--surface-soft); border-radius: 12px; padding: 8px 11px; margin-bottom: 7px; font-size: 0.8rem; }
@@ -1646,12 +1720,6 @@ HTML_TEMPLATE = r"""
         .msg-theirs { align-self: flex-start; background: var(--surface-soft); color: var(--text-main); }
         .emoji-picker-strip { display: flex; gap: 8px; padding: 6px 12px; background: var(--card-dark); border-top: 1px solid rgba(255,255,255,0.08); overflow-x: auto; }
 
-        .creator-footer { text-align: center; padding: 14px 10px 6px; font-size: 0.86rem; font-weight: 700; }
-        .creator-text {
-            background: linear-gradient(90deg, #ffd700, #ff5e7e, #39ff14, #ffd700);
-            background-size: 200% auto; -webkit-background-clip: text; -webkit-text-fill-color: transparent;
-            animation: shineText 3.5s linear infinite;
-        }
         .beating-heart { display: inline-flex; width: 17px; height: 17px; vertical-align: middle; margin-left: 3px; animation: heartbeat 1s infinite; }
         @keyframes heartbeat { 0%, 100% { transform: scale(1); } 25% { transform: scale(1.28); } 50% { transform: scale(1.05); } 75% { transform: scale(1.34); } }
 
@@ -1675,10 +1743,9 @@ HTML_TEMPLATE = r"""
             position: relative; width: 46px; height: 46px; border-radius: 50%;
             background: radial-gradient(circle at 30% 25%, #243b55, #0b1320 75%);
             border: 1.8px solid #38bdf8;
-            box-shadow: 0 6px 18px rgba(14, 165, 233, 0.42), 0 0 10px rgba(255, 215, 0, 0.25);
             display: flex; align-items: center; justify-content: center; cursor: pointer;
             animation: botFloat 2.8s ease-in-out infinite;
-            transition: transform 0.15s ease, box-shadow 0.2s ease;
+            transition: transform 0.15s ease;
         }
         .techdev-robot-btn.dragging { animation: none; transform: scale(1.1); }
         @keyframes botFloat { 0%, 100% { transform: translateY(0px) rotate(-2deg); } 50% { transform: translateY(-4px) rotate(2deg); } }
@@ -1708,8 +1775,7 @@ HTML_TEMPLATE = r"""
         #techdev-chat-window {
             position: fixed; right: 14px; bottom: 134px; width: 92vw; max-width: 350px;
             max-height: 62vh; background: #101218; border: 1.5px solid #38bdf8;
-            border-radius: 20px; box-shadow: 0 16px 40px rgba(0, 0, 0, 0.78);
-            z-index: 540; display: none; flex-direction: column; overflow: hidden;
+            border-radius: 20px; z-index: 540; display: none; flex-direction: column; overflow: hidden;
         }
         #techdev-chat-window.open { display: flex; }
         .techdev-win-header {
@@ -1848,10 +1914,10 @@ HTML_TEMPLATE = r"""
     </div>
 
     <!-- ================= MENÚ LATERAL ================= -->
-    <div id="drawer-backdrop" class="drawer-backdrop" onclick="closeTopOverlayOrDrawer()"></div>
+    <div id="drawer-backdrop" class="drawer-backdrop" onclick="goBackNav()"></div>
     <aside id="drawer-panel" class="drawer-panel">
         <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:16px;">
-            <span style="font-weight:800; font-size:1.25rem; color:#ffd700;">Busco</span>
+            <span style="font-weight:800; font-size:1.25rem; color:#ffd700;">Busco 🔎</span>
             <button type="button" class="circle-icon-btn" onclick="goBackNav()">
                 <span class="ico-svg" style="width:15px;height:15px;"><svg viewBox="0 0 24 24" fill="none"><path d="M6 6L18 18M18 6L6 18" stroke="#ff5e7e" stroke-width="2.5" stroke-linecap="round"/></svg></span>
             </button>
@@ -1934,14 +2000,23 @@ HTML_TEMPLATE = r"""
                     <button type="button" class="gold-btn" id="ai-assist-btn" style="padding:5px 11px; font-size:0.74rem;" onclick="assistPostWithAI()">✨ Mejorar con IA</button>
                 </div>
                 <textarea id="post-content" class="pill-input no-left" style="border-radius:16px; min-height:70px; margin-bottom:10px;" placeholder="Escribe lo que quieras compartir o una idea para que la IA la redacte..."></textarea>
-                <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:10px;">
+                <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:8px;">
                     <label class="gold-btn" style="cursor:pointer;">
                         Foto miniatura
                         <input type="file" id="post-photo-input" accept="image/*" style="display:none;" onchange="handlePostPhoto(event)">
                     </label>
                     <span id="post-photo-status" style="font-size:0.74rem; color:var(--text-muted);">Sin foto</span>
                 </div>
-                <img id="post-photo-preview" src="" style="display:none; width:100%; max-height:180px; object-fit:cover; border-radius:12px; margin-bottom:10px;">
+                <div class="fit-toggle-row" id="post-fit-row" style="display:none;">
+                    <span>Ajuste de imagen:</span>
+                    <div style="display:flex; gap:6px;">
+                        <button type="button" class="react-chip" id="post-fit-screen-btn" style="border-color:#ffd700;color:#ffd700;" onclick="setPostFitMode('fit')">Ajustar a pantalla</button>
+                        <button type="button" class="react-chip" id="post-fit-fill-btn" onclick="setPostFitMode('cover')">Rellenar</button>
+                    </div>
+                </div>
+                <div class="media-preview-box" id="post-photo-box">
+                    <img id="post-photo-preview" src="" class="fit-contain">
+                </div>
                 <button type="button" class="gold-btn" style="width:100%;" onclick="publishPost()">Publicar</button>
             </div>
             <div id="postsList"></div>
@@ -2030,13 +2105,6 @@ HTML_TEMPLATE = r"""
             </div>
         </section>
 
-        <footer class="creator-footer">
-            <span class="creator-text">Creado por luisernesto95</span>
-            <span class="beating-heart ico-svg">
-                <svg viewBox="0 0 24 24" fill="none"><path d="M12 21.2C12 21.2 3 15.1 3 8.6C3 5.7 5.3 3.5 8.1 3.5C9.8 3.5 11.3 4.3 12 5.6C12.7 4.3 14.2 3.5 15.9 3.5C18.7 3.5 21 5.7 21 8.6C21 15.1 12 21.2 12 21.2Z" fill="url(#heartGrad)"/></svg>
-            </span>
-        </footer>
-
         <nav class="bottom-nav">
             <div class="nav-tab active" onclick="switchTab('feed', this)">
                 <span class="ico-svg" style="width:18px;height:18px;"><svg viewBox="0 0 24 24" fill="none"><rect x="3" y="4" width="18" height="16" rx="2.5" stroke="currentColor" stroke-width="2"/><path d="M7 9H17M7 13H14M7 17H11" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></span>
@@ -2053,6 +2121,9 @@ HTML_TEMPLATE = r"""
         </nav>
     </div>
 
+    <!-- ================= SELECTOR FLOTANTE DE REACCIONES TIPO FACEBOOK ================= -->
+    <div id="fb-picker-popover" class="fb-picker-popover" onclick="event.stopPropagation()"></div>
+
     <!-- ================= MODAL CREAR ESTADO (24H) ================= -->
     <div id="create-story-modal" class="modal-overlay" onclick="if(event.target===this) goBackNav()">
         <div class="card-box" style="width:100%; max-width:390px;">
@@ -2063,7 +2134,7 @@ HTML_TEMPLATE = r"""
                 </button>
             </div>
             <textarea id="story-text-input" class="pill-input no-left" style="border-radius:14px; min-height:70px; margin-bottom:10px;" placeholder="Escribe un estado rápido..."></textarea>
-            <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:10px;">
+            <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:8px;">
                 <label class="gold-btn" style="cursor:pointer;">
                     <span class="ico-svg" style="width:15px;height:15px;"><svg viewBox="0 0 24 24" fill="none"><rect x="3" y="5" width="18" height="14" rx="2.5" stroke="#ffd700" stroke-width="2"/><circle cx="8.5" cy="10" r="1.5" fill="#ffd700"/><path d="M5 17L10 12L13.5 15.5L16.5 12.5L19 15" stroke="#38bdf8" stroke-width="1.8" stroke-linecap="round"/></svg></span>
                     <span>Foto de estado</span>
@@ -2071,12 +2142,21 @@ HTML_TEMPLATE = r"""
                 </label>
                 <span id="story-photo-status" style="font-size:0.74rem; color:var(--text-muted);">Sin foto</span>
             </div>
-            <img id="story-photo-preview" src="" style="display:none; width:100%; max-height:170px; object-fit:cover; border-radius:12px; margin-bottom:10px;">
+            <div class="fit-toggle-row" id="story-fit-row" style="display:none;">
+                <span>Ajuste de foto:</span>
+                <div style="display:flex; gap:6px;">
+                    <button type="button" class="react-chip" id="story-fit-screen-btn" style="border-color:#ffd700;color:#ffd700;" onclick="setStoryFitMode('fit')">Ajustar a pantalla</button>
+                    <button type="button" class="react-chip" id="story-fit-fill-btn" onclick="setStoryFitMode('cover')">Rellenar</button>
+                </div>
+            </div>
+            <div class="media-preview-box" id="story-photo-box">
+                <img id="story-photo-preview" src="" class="fit-contain">
+            </div>
             <button type="button" class="gold-btn" style="width:100%;" onclick="publishStory()">Publicar Estado</button>
         </div>
     </div>
 
-    <!-- ================= MODAL VER ESTADO (VISTAS + QUIÉN LO VIO + REACCIONES + ELIMINAR) ================= -->
+    <!-- ================= MODAL VER ESTADO ================= -->
     <div id="view-story-modal" class="modal-overlay" onclick="if(event.target===this) goBackNav()">
         <div class="card-box story-viewer-box" id="story-viewer-card"></div>
     </div>
@@ -2195,7 +2275,7 @@ HTML_TEMPLATE = r"""
     <div id="search-modal" class="modal-overlay" onclick="if(event.target===this) goBackNav()">
         <div class="card-box" style="width:100%; max-width:420px; max-height:84vh; overflow-y:auto;">
             <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
-                <h3 style="color:#ffd700;">Buscar</h3>
+                <h3 style="color:#ffd700;">Buscar 🔎</h3>
                 <button type="button" class="circle-icon-btn" onclick="goBackNav()">✕</button>
             </div>
             <select id="search-filter" class="pill-select no-left" style="margin-bottom:8px;" onchange="runSearchFilter()">
@@ -2311,23 +2391,95 @@ HTML_TEMPLATE = r"""
             <span class="ico-svg" style="width:18px;height:18px;margin-left:2px;">${ICON_GOLD_VERIFIED}</span>
         </span>`;
 
-        const REAL_EMOJIS = {
-            like: { label: "Me gusta", svg: `<svg viewBox="0 0 24 24" width="16" height="16" fill="none"><path d="M7 11V20H4C3.4 20 3 19.6 3 19V12C3 11.4 3.4 11 4 11H7ZM9 11L12.5 4.5C12.9 3.8 14 4 14 4.9V9.5H19.2C20.2 9.5 20.9 10.4 20.7 11.3L19.1 18.3C18.9 19.3 18 20 17 20H9V11Z" fill="url(#blueVerGrad)"/></svg>` },
-            love: { label: "Me encanta", svg: `<svg viewBox="0 0 24 24" width="16" height="16" fill="none"><path d="M12 21C12 21 3.5 15.2 3.5 8.8C3.5 6 5.7 3.8 8.4 3.8C10 3.8 11.4 4.6 12 5.8C12.6 4.6 14 3.8 15.6 3.8C18.3 3.8 20.5 6 20.5 8.8C20.5 15.2 12 21 12 21Z" fill="url(#heartGrad)"/></svg>` },
-            fire: { label: "Fuego", svg: `<svg viewBox="0 0 24 24" width="16" height="16" fill="none"><path d="M12.5 2.5C12.5 2.5 18 6.8 18 12.5C18 16.1 15.3 19.5 11.5 19.5C7.8 19.5 5.5 16.7 5.5 13.3C5.5 10.6 7.4 8.5 8.8 7.5C8.5 9.3 9.4 10.5 10.4 10.5C9.8 7.5 11.2 4.4 12.5 2.5Z" fill="url(#goldGrad)"/></svg>` },
-            star: { label: "Top", svg: `<svg viewBox="0 0 24 24" width="16" height="16" fill="none"><path d="M12 3L14.8 8.7L21 9.6L16.5 14L17.6 20.2L12 17.2L6.4 20.2L7.5 14L3 9.6L9.2 8.7L12 3Z" fill="url(#goldGrad)"/></svg>` }
+        // Emojis animados tipo Facebook (Like, Me encanta, Me divierte, Me asombra, Fuego)
+        const FB_REACTIONS = {
+            like: {
+                label: "Me gusta",
+                color: "#3b82f6",
+                svg: `<svg viewBox="0 0 28 28"><circle cx="14" cy="14" r="13" fill="#2563eb"/><path d="M9.5 13.5H11.5V20.5H9.5C9 20.5 8.5 20 8.5 19.5V14.5C8.5 14 9 13.5 9.5 13.5ZM13 13.3L15.4 8.2C15.7 7.6 16.6 7.8 16.6 8.5V12.2H19.8C20.6 12.2 21.1 12.9 20.9 13.6L19.5 19.3C19.3 20 18.7 20.5 18 20.5H13V13.3Z" fill="#ffffff"/></svg>`
+            },
+            love: {
+                label: "Me encanta",
+                color: "#f43f5e",
+                svg: `<svg viewBox="0 0 28 28"><circle cx="14" cy="14" r="13" fill="#f43f5e"/><path d="M14 21.2C14 21.2 7.5 16.8 7.5 11.8C7.5 9.6 9.2 8 11.2 8C12.5 8 13.5 8.6 14 9.5C14.5 8.6 15.5 8 16.8 8C18.8 8 20.5 9.6 20.5 11.8C20.5 16.8 14 21.2 14 21.2Z" fill="#ffffff"/></svg>`
+            },
+            haha: {
+                label: "Me divierte",
+                color: "#facc15",
+                svg: `<svg viewBox="0 0 28 28"><circle cx="14" cy="14" r="13" fill="#facc15"/><ellipse cx="10.2" cy="11.5" rx="1.8" ry="1.2" fill="#1f2937"/><ellipse cx="17.8" cy="11.5" rx="1.8" ry="1.2" fill="#1f2937"/><path d="M8.8 15.5C9.7 19.3 18.3 19.3 19.2 15.5Z" fill="#1f2937"/><path d="M10.4 17.5C11.8 18.7 16.2 18.7 17.6 17.5Z" fill="#fb7185"/></svg>`
+            },
+            wow: {
+                label: "Me asombra",
+                color: "#f59e0b",
+                svg: `<svg viewBox="0 0 28 28"><circle cx="14" cy="14" r="13" fill="#fbbf24"/><circle cx="10.2" cy="11.2" r="1.7" fill="#1f2937"/><circle cx="17.8" cy="11.2" r="1.7" fill="#1f2937"/><ellipse cx="14" cy="17.5" rx="2.5" ry="3.2" fill="#1f2937"/></svg>`
+            },
+            fire: {
+                label: "Fuego",
+                color: "#fb923c",
+                svg: `<svg viewBox="0 0 28 28"><circle cx="14" cy="14" r="13" fill="#ea580c"/><path d="M14.5 6.5C14.5 6.5 19.5 10.2 19.5 15.2C19.5 18.5 17 21.2 13.6 21.2C10.2 21.2 8.2 18.8 8.2 15.8C8.2 13.4 9.9 11.5 11.2 10.6C11 12.2 11.8 13.2 12.7 13.2C12.2 10.5 13.4 8 14.5 6.5Z" fill="#fef08a"/></svg>`
+            }
         };
 
-        let navStack = ["feed"];
+        let pickerTarget = null;
+        function openReactionPicker(anchorEl, targetType, targetId) {
+            const pop = document.getElementById("fb-picker-popover");
+            if (pickerTarget && pickerTarget.type === targetType && pickerTarget.id === targetId && pop.classList.contains("open")) {
+                closeReactionPicker();
+                return;
+            }
+            pickerTarget = { type: targetType, id: targetId };
+            pop.innerHTML = Object.keys(FB_REACTIONS).map(k => `
+                <button type="button" class="fb-picker-btn" title="${FB_REACTIONS[k].label}" onclick="selectPickedReaction('${k}')">
+                    <span class="fb-react-emoji">${FB_REACTIONS[k].svg}</span>
+                </button>
+            `).join("");
+            const rect = anchorEl.getBoundingClientRect();
+            pop.classList.add("open");
+            const popW = pop.offsetWidth || 200;
+            const left = Math.min(Math.max(10, rect.left), window.innerWidth - popW - 10);
+            const top = Math.max(12, rect.top - 50);
+            pop.style.left = left + "px";
+            pop.style.top = top + "px";
+        }
+        function closeReactionPicker() {
+            document.getElementById("fb-picker-popover").classList.remove("open");
+            pickerTarget = null;
+        }
+        async function selectPickedReaction(reactionKey) {
+            if (!pickerTarget) return;
+            const { type, id } = pickerTarget;
+            closeReactionPicker();
+            if (type === "post") {
+                await reactPost(id, reactionKey, null);
+            } else if (type === "message") {
+                await reactToChatMsg(id, reactionKey);
+            } else if (type === "story") {
+                await reactToStory(id, reactionKey);
+            }
+        }
+        document.addEventListener("click", (e) => {
+            if (!e.target.closest("#fb-picker-popover") && !e.target.closest("[data-rx-trigger]")) {
+                closeReactionPicker();
+            }
+        });
+
+        let navStack = ["tab:feed"];
         function pushNavState(entry) {
             navStack.push(entry);
             try { history.pushState({ buscoNav: entry, idx: navStack.length }, ""); } catch (e) {}
         }
         function goBackNav() {
-            if (window.history && history.length > 1) history.back();
-            else handlePopstateInternal();
+            if (closeTopOverlayOrDrawer()) {
+                if (navStack.length > 1) navStack.pop();
+                try { history.replaceState({ buscoNav: navStack[navStack.length - 1] || "tab:feed", idx: navStack.length }, ""); } catch (e) {}
+                return;
+            }
+            if (window.history && history.length > 1) {
+                history.back();
+            }
         }
         function closeTopOverlayOrDrawer() {
+            closeReactionPicker();
             if (document.getElementById("share-sheet-backdrop").classList.contains("open")) {
                 document.getElementById("share-sheet-backdrop").classList.remove("open"); return true;
             }
@@ -2371,7 +2523,7 @@ HTML_TEMPLATE = r"""
             if (closeTopOverlayOrDrawer()) return;
             if (navStack.length > 1) {
                 navStack.pop();
-                const prev = navStack[navStack.length - 1] || "feed";
+                const prev = navStack[navStack.length - 1] || "tab:feed";
                 const tabName = prev.startsWith("tab:") ? prev.slice(4) : "feed";
                 const tabs = document.querySelectorAll(".nav-tab");
                 const idx = tabName === "feed" ? 0 : (tabName === "users" ? 1 : (tabName === "profile" ? 2 : -1));
@@ -2405,10 +2557,10 @@ HTML_TEMPLATE = r"""
         document.querySelectorAll(".eye-toggle-btn").forEach(btn => { btn.innerHTML = EYE_OPEN_SVG; });
 
         const emojiStripEl = document.getElementById("chat-emoji-strip");
-        Object.keys(REAL_EMOJIS).forEach(k => {
+        Object.keys(FB_REACTIONS).forEach(k => {
             const b = document.createElement("button");
             b.type = "button"; b.className = "react-chip";
-            b.innerHTML = `${REAL_EMOJIS[k].svg}<span>${REAL_EMOJIS[k].label}</span>`;
+            b.innerHTML = `<span class="fb-react-emoji">${FB_REACTIONS[k].svg}</span><span>${FB_REACTIONS[k].label}</span>`;
             b.onclick = () => {
                 const inp = document.getElementById("chat-input");
                 inp.value = (inp.value + " :" + k + ":").trim(); inp.focus();
@@ -2419,8 +2571,8 @@ HTML_TEMPLATE = r"""
         function renderRealTokens(text) {
             if (!text) return "";
             let safe = text.replace(/</g, "&lt;").replace(/>/g, "&gt;");
-            Object.keys(REAL_EMOJIS).forEach(k => {
-                safe = safe.split(":" + k + ":").join(`<span class="ico-svg" style="width:15px;height:15px;vertical-align:middle;">${REAL_EMOJIS[k].svg}</span>`);
+            Object.keys(FB_REACTIONS).forEach(k => {
+                safe = safe.split(":" + k + ":").join(`<span class="fb-react-emoji fb-react-burst" style="vertical-align:middle;">${FB_REACTIONS[k].svg}</span>`);
             });
             return safe;
         }
@@ -2543,7 +2695,7 @@ HTML_TEMPLATE = r"""
 
         async function doLogin() {
             const res = await fetch("/api/login", {
-                method: "POST", headers: {"Content-Type": "application/json"},
+                method: "POST", headers: {"Content-Type": "application/json"}, credentials: "same-origin",
                 body: JSON.stringify({ identifier: document.getElementById("login-id").value, password: document.getElementById("login-pass").value })
             });
             const data = await res.json();
@@ -2563,7 +2715,7 @@ HTML_TEMPLATE = r"""
                 municipality: document.getElementById("reg-municipality").value
             };
             const res = await fetch("/api/register", {
-                method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(payload)
+                method: "POST", headers: {"Content-Type": "application/json"}, credentials: "same-origin", body: JSON.stringify(payload)
             });
             const data = await res.json();
             if (data.ok) { playRealtimeSound("login"); enterApp(); }
@@ -2572,14 +2724,14 @@ HTML_TEMPLATE = r"""
 
         async function doLogout() {
             if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
-            await fetch("/api/logout", {method: "POST"});
+            await fetch("/api/logout", {method: "POST", credentials: "same-origin"});
             location.reload();
         }
 
-        let currentState = null, currentUser = null, pendingPostThumb = "", pendingChatThumb = "", activeChatUserId = null, lastMsgCount = 0, pollTimer = null;
+        let currentState = null, currentUser = null, pendingPostThumb = "", pendingPostFit = "fit", pendingChatThumb = "", activeChatUserId = null, lastMsgCount = 0, pollTimer = null;
         let lastProfileSyncedId = null, activeSharePost = null, pendingShareText = "", lastRenderedChatMsgs = [];
         let deletedConvPeerIds = new Set(), activeProfileUserId = null, activeProfileTab = "posts";
-        let pendingStoryPhoto = "", activeStoryId = null, viewedPostIds = new Set();
+        let pendingStoryPhoto = "", pendingStoryFit = "fit", activeStoryId = null, viewedPostIds = new Set();
 
         const fabWrap = document.getElementById("techdev-fab-wrap");
         const robotBtn = document.getElementById("techdev-robot-btn");
@@ -2719,9 +2871,8 @@ HTML_TEMPLATE = r"""
         function enterApp() {
             const auth = document.getElementById("auth-screen");
             const app = document.getElementById("app-container");
-            auth.classList.add("hidden"); app.style.display = "block";
+            auth.classList.add("hidden"); auth.style.display = "none"; app.style.display = "block";
             initTechDevBotState();
-            setTimeout(() => { auth.style.display = "none"; }, 300);
             touchActivity(); refreshState();
             if (!pollTimer) pollTimer = setInterval(() => {
                 if (Date.now() - lastActivityAt > 5 * 60 * 1000) {
@@ -2751,7 +2902,7 @@ HTML_TEMPLATE = r"""
         }
 
         async function refreshState() {
-            const res = await fetch("/api/state");
+            const res = await fetch("/api/state", { credentials: "same-origin", cache: "no-store" });
             const data = await res.json();
             if (!data.logged_in) {
                 if (data.force_reason && currentUser) { alert(data.force_reason); location.reload(); }
@@ -2827,7 +2978,6 @@ HTML_TEMPLATE = r"""
             if (me.cover) { cov.src = me.cover; cov.style.display = "block"; }
 
             const ep = document.getElementById("edit-province");
-            const em = document.getElementById("edit-municipality");
             if (ep && Object.keys(PROVINCIAS_MUNICIPIOS || {}).length) {
                 if (!ep.options.length || ep.options.length < 2) {
                     ep.innerHTML = `<option value="">Provincia</option>` + Object.keys(PROVINCIAS_MUNICIPIOS).map(p => `<option value="${p}">${p}</option>`).join("");
@@ -2895,7 +3045,18 @@ HTML_TEMPLATE = r"""
             `).join("") : `<div style="font-size:0.74rem; color:var(--text-muted); padding:4px 0;">Nadie más en línea ahora</div>`;
         }
 
-        // ================= ESTADOS (CREAR, VER, QUIÉN VIO, REACCIONAR, ELIMINAR) =================
+        // ================= ESTADOS (AJUSTE A PANTALLA + REACCIONES FB + QUIÉN VIO) =================
+        function setStoryFitMode(mode) {
+            pendingStoryFit = mode;
+            const img = document.getElementById("story-photo-preview");
+            img.classList.toggle("fit-contain", mode === "fit");
+            img.classList.toggle("fit-cover", mode === "cover");
+            document.getElementById("story-fit-screen-btn").style.borderColor = mode === "fit" ? "#ffd700" : "";
+            document.getElementById("story-fit-screen-btn").style.color = mode === "fit" ? "#ffd700" : "";
+            document.getElementById("story-fit-fill-btn").style.borderColor = mode === "cover" ? "#ffd700" : "";
+            document.getElementById("story-fit-fill-btn").style.color = mode === "cover" ? "#ffd700" : "";
+        }
+
         function renderStories(stories) {
             const row = document.getElementById("storiesRow");
             const myAv = currentUser && currentUser.avatar
@@ -2907,7 +3068,7 @@ HTML_TEMPLATE = r"""
                 <div class="story-circle-item" onclick="${myStory ? `openStoryViewer(${myStory.id})` : 'openCreateStoryModal()'}">
                     ${myStory ? `<button type="button" class="story-delete-btn" onclick="deleteStory(event, ${myStory.id})" title="Eliminar estado"><span class="ico-svg" style="width:11px;height:11px;"><svg viewBox="0 0 24 24" fill="none"><path d="M6 6L18 18M18 6L6 18" stroke="#fff" stroke-width="2.6" stroke-linecap="round"/></svg></span></button>` : ""}
                     <div class="story-ring-wrap ${myStory ? '' : 'mine-ring'}">
-                        <div class="story-ring-inner">${myStory && myStory.image_data ? `<img src="${myStory.image_data}">` : myAv}</div>
+                        <div class="story-ring-inner">${myStory && myStory.image_data ? `<img src="${myStory.image_data}" class="${myStory.image_fit === 'cover' ? 'fit-cover' : 'fit-contain'}">` : myAv}</div>
                     </div>
                     <button type="button" class="story-plus-badge" onclick="event.stopPropagation(); openCreateStoryModal();" title="Agregar estado">
                         <span class="ico-svg" style="width:13px;height:13px;">${SVG_PLUS_REAL}</span>
@@ -2917,7 +3078,7 @@ HTML_TEMPLATE = r"""
 
             const othersHtml = (stories || []).filter(s => s.user_id !== currentUser.id).map(s => {
                 const inner = s.image_data
-                    ? `<img src="${s.image_data}">`
+                    ? `<img src="${s.image_data}" class="${s.image_fit === 'cover' ? 'fit-cover' : 'fit-contain'}">`
                     : (s.avatar ? `<img src="${s.avatar}">` : `<span>${(s.text_content || s.username).slice(0, 6)}</span>`);
                 return `
                 <div class="story-circle-item" onclick="openStoryViewer(${s.id})" title="${(s.text_content || s.username).replace(/"/g, "")}">
@@ -2936,9 +3097,11 @@ HTML_TEMPLATE = r"""
 
         function openCreateStoryModal() {
             pendingStoryPhoto = "";
+            setStoryFitMode("fit");
             document.getElementById("story-text-input").value = "";
             document.getElementById("story-photo-input").value = "";
-            document.getElementById("story-photo-preview").style.display = "none";
+            document.getElementById("story-photo-box").style.display = "none";
+            document.getElementById("story-fit-row").style.display = "none";
             document.getElementById("story-photo-status").innerText = "Sin foto";
             document.getElementById("create-story-modal").style.display = "flex";
             pushNavState("modal:create-story");
@@ -2947,10 +3110,12 @@ HTML_TEMPLATE = r"""
         function handleStoryPhoto(e) {
             const file = e.target.files[0];
             if (!file) return;
-            createThumbnailDataUrl(file, 540, 0.72, (thumb) => {
+            createThumbnailDataUrl(file, 640, 0.75, (thumb) => {
                 pendingStoryPhoto = thumb;
                 const prev = document.getElementById("story-photo-preview");
-                prev.src = thumb; prev.style.display = "block";
+                prev.src = thumb;
+                document.getElementById("story-photo-box").style.display = "block";
+                document.getElementById("story-fit-row").style.display = "flex";
                 document.getElementById("story-photo-status").innerText = "Foto lista";
             });
         }
@@ -2960,7 +3125,7 @@ HTML_TEMPLATE = r"""
             if (!txt && !pendingStoryPhoto) return alert("Escribe un texto o elige una foto para tu estado.");
             const res = await fetch("/api/stories", {
                 method: "POST", headers: {"Content-Type": "application/json"},
-                body: JSON.stringify({ text_content: txt, image_data: pendingStoryPhoto })
+                body: JSON.stringify({ text_content: txt, image_data: pendingStoryPhoto, image_fit: pendingStoryFit })
             });
             const data = await res.json();
             if (!data.ok) return alert(data.error || "No se pudo publicar el estado.");
@@ -2986,12 +3151,12 @@ HTML_TEMPLATE = r"""
                 return;
             }
             const rx = st.reactions || {};
-            const rxButtons = Object.keys(REAL_EMOJIS).map(k => {
+            const rxButtons = Object.keys(FB_REACTIONS).map(k => {
                 const active = st.my_reaction === k;
                 const cnt = rx[k] || 0;
-                return `<button type="button" class="react-chip" style="${active ? 'border-color:#ffd700;background:rgba(212,175,55,0.2);' : ''}" onclick="reactToStory(${st.id}, '${k}')">
-                    <span class="ico-svg" style="width:15px;height:15px;">${REAL_EMOJIS[k].svg}</span>
-                    <span>${REAL_EMOJIS[k].label}</span>
+                return `<button type="button" class="react-chip" style="${active ? 'border-color:#ffd700;background:rgba(212,175,55,0.22);' : ''}" onclick="reactToStory(${st.id}, '${k}')">
+                    <span class="fb-react-emoji ${active ? 'fb-react-burst' : ''}">${FB_REACTIONS[k].svg}</span>
+                    <span>${FB_REACTIONS[k].label}</span>
                     ${cnt ? `<b>${cnt}</b>` : ""}
                 </button>`;
             }).join("");
@@ -3007,9 +3172,11 @@ HTML_TEMPLATE = r"""
                             <div style="font-size:0.7rem;color:#ffd700;">@${v.username}</div>
                         </div>
                     </div>
-                    <span class="ico-svg" style="width:15px;height:15px;opacity:0.8;">${SVG_EYE_REAL}</span>
+                    <span class="ico-svg" style="width:15px;height:15px;opacity:0.85;">${SVG_EYE_REAL}</span>
                 </div>
             `).join("") : `<div style="font-size:0.78rem; color:var(--text-muted); padding:4px 2px;">Aún no hay visualizaciones de otros usuarios.</div>`;
+
+            const storyImgFitClass = st.image_fit === "cover" ? "fit-cover" : "fit-contain";
 
             card.innerHTML = `
                 <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px; gap:8px;">
@@ -3031,7 +3198,7 @@ HTML_TEMPLATE = r"""
                         </button>
                     </div>
                 </div>
-                ${st.image_data ? `<img src="${st.image_data}" style="width:100%; max-height:240px; object-fit:cover; border-radius:14px; margin-bottom:10px;">` : ""}
+                ${st.image_data ? `<div class="media-preview-box" style="display:block;height:240px;"><img src="${st.image_data}" class="${storyImgFitClass}"></div>` : ""}
                 ${st.text_content ? `<div style="padding:12px; background:var(--surface-soft); border-radius:14px; font-size:0.94rem; margin-bottom:10px;">${renderRealTokens(st.text_content)}</div>` : ""}
                 <div class="story-stats-bar">
                     <span class="story-stat-item">
@@ -3071,14 +3238,27 @@ HTML_TEMPLATE = r"""
             refreshState();
         }
 
-        // ================= POSTS + VISTAS =================
+        // ================= POSTS + AJUSTE FOTO + REACCIONES FB + QUIÉN VIO =================
+        function setPostFitMode(mode) {
+            pendingPostFit = mode;
+            const img = document.getElementById("post-photo-preview");
+            img.classList.toggle("fit-contain", mode === "fit");
+            img.classList.toggle("fit-cover", mode === "cover");
+            document.getElementById("post-fit-screen-btn").style.borderColor = mode === "fit" ? "#ffd700" : "";
+            document.getElementById("post-fit-screen-btn").style.color = mode === "fit" ? "#ffd700" : "";
+            document.getElementById("post-fit-fill-btn").style.borderColor = mode === "cover" ? "#ffd700" : "";
+            document.getElementById("post-fit-fill-btn").style.color = mode === "cover" ? "#ffd700" : "";
+        }
+
         function handlePostPhoto(e) {
             const file = e.target.files[0];
             if (!file) return;
             createThumbnailDataUrl(file, 640, 0.72, (thumb) => {
                 pendingPostThumb = thumb;
                 const prev = document.getElementById("post-photo-preview");
-                prev.src = thumb; prev.style.display = "block";
+                prev.src = thumb;
+                document.getElementById("post-photo-box").style.display = "block";
+                document.getElementById("post-fit-row").style.display = "flex";
                 document.getElementById("post-photo-status").innerText = "Miniatura lista";
             });
         }
@@ -3146,15 +3326,16 @@ HTML_TEMPLATE = r"""
             if (!content && !pendingPostThumb) return alert("Escribe algo o adjunta una foto.");
             const res = await fetch("/api/posts", {
                 method: "POST", headers: {"Content-Type": "application/json"},
-                body: JSON.stringify({ content, image_thumb: pendingPostThumb })
+                body: JSON.stringify({ content, image_thumb: pendingPostThumb, image_fit: pendingPostFit })
             });
             const data = await res.json();
             if (!data.ok) return alert(data.error || "Error al publicar");
             document.getElementById("post-content").value = "";
             document.getElementById("post-photo-input").value = "";
-            document.getElementById("post-photo-preview").style.display = "none";
+            document.getElementById("post-photo-box").style.display = "none";
+            document.getElementById("post-fit-row").style.display = "none";
             document.getElementById("post-photo-status").innerText = "Sin foto";
-            pendingPostThumb = ""; refreshState();
+            pendingPostThumb = ""; setPostFitMode("fit"); refreshState();
         }
 
         async function registerPostView(postId) {
@@ -3189,10 +3370,33 @@ HTML_TEMPLATE = r"""
             document.querySelectorAll("[data-post-view-id]").forEach(el => postViewObserver.observe(el));
         }
 
+        function openPostViewersModal(postId) {
+            const p = (currentState && currentState.posts || []).find(x => x.id === postId);
+            if (!p) return;
+            const viewers = p.viewers || [];
+            const titleEl = document.getElementById("tray-title");
+            const bodyEl = document.getElementById("tray-body");
+            titleEl.innerText = `Vistas (${viewers.length})`;
+            bodyEl.innerHTML = viewers.length ? viewers.map(v => `
+                <div class="story-viewer-row" onclick="goBackNav(); openUserProfile(${v.user_id});" style="cursor:pointer;">
+                    <div style="display:flex; align-items:center; gap:9px; min-width:0;">
+                        <div class="avatar-img" style="width:34px;height:34px;font-size:0.8rem;">${v.avatar ? `<img src="${v.avatar}" style="width:100%;height:100%;border-radius:50%;object-fit:cover;">` : (v.full_name || "U").charAt(0)}</div>
+                        <div style="min-width:0;">
+                            <div style="font-weight:700;font-size:0.84rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${v.full_name}</div>
+                            <div style="font-size:0.72rem;color:#ffd700;">@${v.username}</div>
+                        </div>
+                    </div>
+                    <span class="ico-svg" style="width:15px;height:15px;">${SVG_EYE_REAL}</span>
+                </div>
+            `).join("") : `<div style="font-size:0.8rem; color:var(--text-muted);">Aún no hay visualizaciones registradas en esta publicación.</div>`;
+            document.getElementById("tray-modal").style.display = "flex";
+            pushNavState("modal:tray");
+        }
+
         async function reactPost(postId, reaction, btnEl) {
             if (btnEl) {
-                const ico = btnEl.querySelector(".ico-svg");
-                if (ico) { ico.classList.remove("react-pop"); void ico.offsetWidth; ico.classList.add("react-pop"); }
+                const ico = btnEl.querySelector(".fb-react-emoji");
+                if (ico) { ico.classList.remove("fb-react-burst"); void ico.offsetWidth; ico.classList.add("fb-react-burst"); }
             }
             await fetch(`/api/posts/${postId}/react`, {
                 method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({reaction})
@@ -3317,11 +3521,17 @@ HTML_TEMPLATE = r"""
         }
 
         function buildPostCardHtml(p) {
-            const likeCnt = ((p.reactions && (p.reactions.love || 0)) + (p.reactions && (p.reactions.like || 0))) || 0;
+            const rxMap = p.reactions || {};
+            const totalRx = Object.values(rxMap).reduce((a, b) => a + b, 0);
             const commentCnt = (p.comments || []).length;
             const viewsCnt = p.views_count || 0;
-            const isLiked = p.my_reaction === "love" || p.my_reaction === "like";
+            const activeRxKey = p.my_reaction && FB_REACTIONS[p.my_reaction] ? p.my_reaction : "like";
+            const hasReacted = Boolean(p.my_reaction && FB_REACTIONS[p.my_reaction]);
             const sharePayload = JSON.stringify({id: p.id, username: p.username, content: p.content || "", image_thumb: p.image_thumb || ""}).replace(/'/g, "&#39;");
+
+            const topRxIcons = Object.keys(FB_REACTIONS).filter(k => (rxMap[k] || 0) > 0).slice(0, 3).map(k => `
+                <span class="fb-react-emoji" style="width:16px;height:16px;margin-left:-3px;">${FB_REACTIONS[k].svg}</span>
+            `).join("");
 
             const commentsHtml = (p.comments || []).map(c => `
                 <div class="comment-item ${c.parent_id ? 'comment-reply' : ''}">
@@ -3333,10 +3543,10 @@ HTML_TEMPLATE = r"""
                 </div>
             `).join("");
 
-            const icoHeart = `<svg viewBox="0 0 24 24" fill="none"><path d="M12 20.5C12 20.5 3.5 14.8 3.5 8.8C3.5 6.1 5.7 4 8.3 4C10 4 11.4 4.8 12 6C12.6 4.8 14 4 15.7 4C18.3 4 20.5 6.1 20.5 8.8C20.5 14.8 12 20.5 12 20.5Z" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round" ${isLiked ? 'fill="currentColor"' : 'fill="none"'}/></svg>`;
             const icoComment = `<svg viewBox="0 0 24 24" fill="none"><path d="M4 5.5C4 4.1 5.1 3 6.5 3H17.5C18.9 3 20 4.1 20 5.5V14.5C20 15.9 18.9 17 17.5 17H9.2L5.2 20.5C4.6 21 3.7 20.6 3.7 19.8V5.5Z" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round" fill="none"/></svg>`;
             const icoShare = `<svg viewBox="0 0 24 24" fill="none"><path d="M22 2L11 13" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/><path d="M22 2L15 22L11 13L2 9L22 2Z" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round" fill="none"/></svg>`;
             const icoEye = `<svg viewBox="0 0 24 24" fill="none"><path d="M2.5 12C4.6 7.8 8 5.5 12 5.5C16 5.5 19.4 7.8 21.5 12C19.4 16.2 16 18.5 12 18.5C8 18.5 4.6 16.2 2.5 12Z" stroke="currentColor" stroke-width="1.8"/><circle cx="12" cy="12" r="2.8" stroke="currentColor" stroke-width="1.8"/></svg>`;
+            const postImgFitClass = p.image_fit === "cover" ? "fit-cover" : "fit-contain";
 
             return `
             <div class="card-box" id="post-${p.id}" data-post-view-id="${p.id}">
@@ -3354,32 +3564,43 @@ HTML_TEMPLATE = r"""
                     <div class="post-options-wrap">
                         <button type="button" class="gear-btn" id="gear-${p.id}" onclick="togglePostOptions(event, ${p.id})" title="Opciones">⚙️</button>
                         <div class="post-options-menu" id="opts-${p.id}">
-                            <button type="button" class="post-opt-item" onclick="toggleSavePost(${p.id}); closeAllPostOptions();">
-                                <span>${p.is_saved ? "★" : "☆"}</span> ${p.is_saved ? "Quitar de guardados" : "Guardar publicación"}
+                            <button type="button" class="post-opt-item" onclick="closePostOptions(${p.id}); toggleSavePost(${p.id});">
+                                <span>${p.is_saved ? "Quitar de guardados" : "Guardar publicación"}</span>
                             </button>
-                            <button type="button" class="post-opt-item danger" onclick="reportPostToAdmin(${p.id}); closeAllPostOptions();">
-                                <span>⚑</span> Reportar al administrador
+                            <button type="button" class="post-opt-item danger" onclick="closePostOptions(${p.id}); reportPostToAdmin(${p.id});">
+                                <span>Reportar al administrador</span>
                             </button>
                         </div>
                     </div>
                 </div>
 
-                ${p.content ? `<p style="font-size:0.88rem; line-height:1.45; margin-bottom:10px;">${renderRealTokens(p.content)}</p>` : ""}
-                ${p.image_thumb ? `<img src="${p.image_thumb}" style="width:100%; max-height:280px; object-fit:cover; border-radius:14px; margin-bottom:8px;">` : ""}
+                ${p.content ? `<div style="font-size:0.9rem; line-height:1.45; margin-bottom:6px;">${renderRealTokens(p.content)}</div>` : ""}
+                ${p.image_thumb ? `<div class="media-preview-box" style="display:block; height:210px;"><img src="${p.image_thumb}" class="${postImgFitClass}"></div>` : ""}
+
+                <div style="display:flex; align-items:center; justify-content:space-between; margin-top:8px; font-size:0.74rem; color:var(--text-muted);">
+                    <div style="display:inline-flex; align-items:center; gap:5px;">
+                        ${topRxIcons ? `<span style="display:inline-flex;align-items:center;padding-left:3px;">${topRxIcons}</span>` : ""}
+                        <span>${totalRx} reacciones</span>
+                    </div>
+                    <button type="button" onclick="openPostViewersModal(${p.id})" style="background:none;border:none;color:#7dd3fc;font-size:0.74rem;font-weight:600;cursor:pointer;display:inline-flex;align-items:center;gap:4px;">
+                        <span class="ico-svg" style="width:14px;height:14px;">${icoEye}</span>
+                        <span id="post-views-${p.id}">${viewsCnt}</span>
+                        <span>vistas</span>
+                    </button>
+                </div>
 
                 <div class="action-bar">
-                    <button type="button" class="action-btn ${isLiked ? 'liked' : ''}" onclick="reactPost(${p.id}, 'love', this)">
-                        <span class="act-ico">${icoHeart}</span>
-                        <span class="action-count">${likeCnt || ""}</span>
+                    <button type="button" data-rx-trigger="1" class="action-btn ${hasReacted ? 'liked' : ''}"
+                        style="${hasReacted ? `color:${FB_REACTIONS[activeRxKey].color};font-weight:700;` : ''}"
+                        onclick="openReactionPicker(this, 'post', ${p.id})"
+                        title="Elegir reacción animada">
+                        <span class="fb-react-emoji ${hasReacted ? 'fb-react-burst' : ''}">${FB_REACTIONS[activeRxKey].svg}</span>
+                        <span>${hasReacted ? FB_REACTIONS[activeRxKey].label : "Reaccionar"}</span>
                     </button>
-                    <button type="button" class="action-btn" onclick="document.getElementById('comment-input-${p.id}').focus()">
+                    <button type="button" class="action-btn" onclick="focusCommentInput(${p.id})" title="Comentar">
                         <span class="act-ico">${icoComment}</span>
-                        <span class="action-count">${commentCnt || ""}</span>
+                        <span class="action-count">${commentCnt}</span>
                     </button>
-                    <span class="action-btn" style="cursor:default; color:#9ca3af;" title="Visualizaciones">
-                        <span class="act-ico">${icoEye}</span>
-                        <span class="action-count" id="post-views-${p.id}">${viewsCnt}</span>
-                    </span>
                     <button type="button" class="action-btn" onclick='openShareSheet(${sharePayload})' title="Compartir">
                         <span class="act-ico">${icoShare}</span>
                     </button>
@@ -3388,376 +3609,464 @@ HTML_TEMPLATE = r"""
                 <div class="comments-panel">
                     ${commentsHtml}
                     <div style="display:flex; gap:6px; margin-top:6px;">
-                        <input type="text" id="comment-input-${p.id}" class="pill-input no-left" style="padding:8px 12px; font-size:0.8rem; margin:0;" placeholder="Escribe un comentario...">
-                        <button type="button" class="gold-btn" style="padding:7px 12px; font-size:0.76rem;" onclick="sendComment(${p.id})">Enviar</button>
+                        <input type="text" id="comment-input-${p.id}" class="pill-input no-left" style="padding:8px 12px; font-size:0.8rem;" placeholder="Escribe un comentario...">
+                        <button type="button" class="gold-btn" style="padding:6px 11px;" onclick="sendComment(${p.id})">Enviar</button>
                     </div>
                 </div>
             </div>`;
         }
 
         function renderPosts(posts) {
-            document.getElementById("postsList").innerHTML = posts.map(buildPostCardHtml).join("");
+            const list = document.getElementById("postsList");
+            if (!posts.length) {
+                list.innerHTML = `<div class="card-box" style="text-align:center; color:var(--text-muted);">No hay publicaciones todavía.</div>`;
+                return;
+            }
+            list.innerHTML = posts.map(buildPostCardHtml).join("");
             observeVisiblePosts();
         }
 
         function renderSavedPosts(posts) {
+            const list = document.getElementById("savedPostsList");
             const saved = posts.filter(p => p.is_saved);
-            const box = document.getElementById("savedPostsList");
-            box.innerHTML = saved.length ? saved.map(buildPostCardHtml).join("") : `<div class="card-box" style="color:var(--text-muted);">No has guardado publicaciones todavía.</div>`;
+            if (!saved.length) {
+                list.innerHTML = `<div class="card-box" style="text-align:center; color:var(--text-muted);">Aún no has guardado publicaciones.</div>`;
+                return;
+            }
+            list.innerHTML = saved.map(buildPostCardHtml).join("");
+            observeVisiblePosts();
+        }
+
+        function togglePostOptions(e, postId) {
+            e.stopPropagation();
+            const menu = document.getElementById(`opts-${postId}`);
+            const btn = document.getElementById(`gear-${postId}`);
+            const wasOpen = menu && menu.classList.contains("show");
+            document.querySelectorAll(".post-options-menu.show").forEach(m => m.classList.remove("show"));
+            document.querySelectorAll(".gear-btn.open").forEach(b => b.classList.remove("open"));
+            if (!wasOpen && menu) { menu.classList.add("show"); if (btn) btn.classList.add("open"); }
+        }
+        function closePostOptions(postId) {
+            const menu = document.getElementById(`opts-${postId}`);
+            const btn = document.getElementById(`gear-${postId}`);
+            if (menu) menu.classList.remove("show");
+            if (btn) btn.classList.remove("open");
+        }
+        document.addEventListener("click", () => {
+            document.querySelectorAll(".post-options-menu.show").forEach(m => m.classList.remove("show"));
+            document.querySelectorAll(".gear-btn.open").forEach(b => b.classList.remove("open"));
+        });
+        function focusCommentInput(postId) {
+            const inp = document.getElementById(`comment-input-${postId}`);
+            if (inp) { inp.scrollIntoView({behavior: "smooth", block: "center"}); inp.focus(); }
         }
 
         function renderOtherUsers(users) {
             const list = document.getElementById("usersList");
             if (!users.length) {
-                list.innerHTML = `<div class="card-box" style="color:var(--text-muted);">Aún no hay otros usuarios registrados.</div>`; return;
+                list.innerHTML = `<div class="card-box" style="color:var(--text-muted); text-align:center;">No hay otros usuarios registrados aún.</div>`;
+                return;
             }
-            const isAdmin = currentUser && currentUser.role === "Administrador";
-
             list.innerHTML = users.map(u => {
-                let friendBtn = "";
-                if (u.friend_status === "none") friendBtn = `<button type="button" class="gold-btn" onclick="sendFriendReq(${u.id})">+ Amigo</button>`;
-                else if (u.friend_status === "sent") friendBtn = `<span style="font-size:0.74rem; color:var(--text-muted);">Enviada</span>`;
-                else if (u.friend_status === "incoming") friendBtn = `<button type="button" class="gold-btn" style="border-color:#22c55e; color:#22c55e;" onclick="acceptFriendReq(${u.request_id})">Aceptar</button>`;
-                else friendBtn = `<span style="font-size:0.74rem; color:#22c55e;">Amigos</span>`;
-
-                let adminRoleSelect = "";
-                if (isAdmin && u.role !== "Administrador") {
-                    adminRoleSelect = `
-                        <select class="pill-select no-left" style="padding:5px 10px; font-size:0.74rem; margin:0; width:auto;" onchange="assignRole(${u.id}, this.value)">
-                            <option value="Usuario" ${u.role === "Usuario" ? "selected" : ""}>Rango: Usuario</option>
-                            <option value="Colaborador" ${u.role === "Colaborador" ? "selected" : ""}>Rango: Colaborador</option>
-                        </select>`;
-                }
+                let fBtn = `<button type="button" class="gold-btn" onclick="sendFriendReq(${u.id})">Agregar</button>`;
+                if (u.friend_status === "sent") fBtn = `<button type="button" class="gold-btn" style="opacity:0.65;">Solicitado</button>`;
+                else if (u.friend_status === "friends") fBtn = `<button type="button" class="gold-btn" style="border-color:#22c55e; color:#86efac;">Amigos</button>`;
+                else if (u.friend_status === "incoming") fBtn = `<button type="button" class="gold-btn" style="border-color:#38bdf8; color:#7dd3fc;" onclick="acceptFriendReq(${u.request_id})">Aceptar</button>`;
 
                 return `
-                <div class="card-box" style="display:flex; align-items:center; justify-content:space-between; gap:8px;">
+                <div class="card-box" style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
                     <div style="display:flex; align-items:center; gap:10px; min-width:0; cursor:pointer;" onclick="openUserProfile(${u.id})">
-                        <div class="avatar-wrap" style="width:44px; height:44px; flex-shrink:0;">
+                        <div class="avatar-wrap" style="width:42px; height:42px; flex-shrink:0;">
                             <div class="avatar-img">${u.avatar ? `<img src="${u.avatar}" style="width:100%;height:100%;border-radius:50%;object-fit:cover;">` : u.full_name.charAt(0)}</div>
-                            ${u.is_online ? `<span class="online-dot"></span>` : ""}
+                            ${u.is_online ? `<span class="online-dot" style="width:10px;height:10px;"></span>` : ""}
                         </div>
                         <div style="min-width:0;">
-                            <div style="font-weight:700; font-size:0.88rem; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${u.full_name}${renderBadges(u.role)}</div>
-                            <div style="font-size:0.74rem; color:#ffd700;">@${u.username}</div>
-                            ${renderRoleTag(u.role)}
+                            <div style="font-weight:700; font-size:0.9rem; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${u.full_name}${renderBadges(u.role)}</div>
+                            <div style="font-size:0.75rem; color:#ffd700;">@${u.username} • ${u.province}</div>
                         </div>
                     </div>
-                    <div style="display:flex; flex-direction:column; gap:6px; align-items:flex-end; flex-shrink:0;">
-                        <div style="display:flex; gap:5px;">
-                            ${friendBtn}
-                            <button type="button" class="gold-btn" onclick="openChat(${u.id}, '${u.full_name.replace(/'/g, "")}')">Chat</button>
-                        </div>
-                        ${adminRoleSelect}
+                    <div style="display:flex; gap:6px; flex-shrink:0;">
+                        ${fBtn}
+                        <button type="button" class="gold-btn" onclick="openChat(${u.id}, '${u.full_name.replace(/'/g, "")}')">Chat</button>
                     </div>
                 </div>`;
             }).join("");
         }
 
-        function renderAdminPanel(data) {
-            const repBox = document.getElementById("adminReportsList");
-            repBox.innerHTML = (data.reports && data.reports.length) ? data.reports.map(r => `
-                <div class="comment-item">
-                    <div style="font-weight:700; color:#ff5e7e;">Reporte de @${r.reporter_username} sobre @${r.author_username} (${r.status})</div>
-                    <div style="margin:4px 0;">Motivo: ${r.reason}</div>
-                    <div style="font-size:0.78rem; color:var(--text-muted); margin-bottom:6px;">Post: "${r.post_content || "Imagen"}"</div>
-                    ${r.post_image ? `<img src="${r.post_image}" style="width:120px; height:75px; object-fit:cover; border-radius:8px; margin-bottom:6px; display:block;">` : ""}
-                    <div style="display:flex; gap:6px;">
-                        <button type="button" class="gold-btn" onclick="adminDeletePost(${r.post_id})">Eliminar Post</button>
-                        <button type="button" class="react-chip" onclick="resolveReport(${r.id})">Marcar Revisado</button>
-                    </div>
-                </div>
-            `).join("") : `<div style="font-size:0.8rem; color:var(--text-muted);">No hay reportes pendientes.</div>`;
-
-            const uBox = document.getElementById("adminUsersList");
-            uBox.innerHTML = (data.other_users || []).map(u => `
-                <div class="comment-item" style="display:flex; justify-content:space-between; align-items:center; gap:6px; flex-wrap:wrap;">
-                    <div><b>@${u.username}</b> ${u.banned ? '<span style="color:#ff5e7e;">[BANEADO]</span>' : ''}</div>
-                    <div style="display:flex; gap:5px;">
-                        <button type="button" class="react-chip" onclick="adminUserAction(${u.id}, 'kick')">Expulsar</button>
-                        <button type="button" class="react-chip" style="color:#ff5e7e;" onclick="adminUserAction(${u.id}, '${u.banned ? 'unban' : 'ban'}')">${u.banned ? 'Desbanear' : 'Banear'}</button>
-                        <button type="button" class="react-chip" style="color:#ef4444;" onclick="adminUserAction(${u.id}, 'delete')">Eliminar</button>
-                    </div>
-                </div>
-            `).join("");
-
-            const pBox = document.getElementById("adminPostsList");
-            pBox.innerHTML = (data.posts || []).map(p => `
-                <div class="comment-item" style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
-                    <div style="min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;"><b>@${p.username}:</b> ${p.content || "[Foto]"}</div>
-                    <button type="button" class="react-chip" style="color:#ff5e7e; flex-shrink:0;" onclick="adminDeletePost(${p.id})">Eliminar</button>
-                </div>
-            `).join("");
-        }
-
-        async function adminUserAction(targetId, action) {
-            await fetch("/api/admin/user_action", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({ target_id: targetId, action }) });
-            refreshState();
-        }
-        async function adminDeletePost(postId) {
-            await fetch(`/api/admin/post/${postId}`, { method: "DELETE" }); refreshState();
-        }
-        async function resolveReport(reportId) {
-            await fetch(`/api/admin/reports/${reportId}/resolve`, { method: "POST" }); refreshState();
-        }
-        async function assignRole(targetId, role) {
-            const res = await fetch(`/api/users/${targetId}/role`, { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({role}) });
-            const data = await res.json();
-            if (!data.ok) alert(data.error || "Solo el Administrador puede asignar rangos.");
-            refreshState();
-        }
-
         async function sendFriendReq(targetId) {
-            if (currentUser && targetId === currentUser.id) { alert("No puedes enviarte solicitud de amistad a ti mismo."); return; }
-            const res = await fetch("/api/friends/request", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({target_id: targetId}) });
-            const data = await res.json();
-            if (!data.ok && data.error) alert(data.error);
+            await fetch("/api/friends/request", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({target_id: targetId}) });
+            refreshState();
+        }
+        async function acceptFriendReq(requestId) {
+            await fetch("/api/friends/accept", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({request_id: requestId}) });
             refreshState();
         }
 
-        function goHomeFeed() {
-            const tabs = document.querySelectorAll(".nav-tab");
-            switchTab("feed", tabs[0] || null);
-            window.scrollTo({ top: 0, behavior: "smooth" });
-        }
-
-        function buildMsgConvRow(m) {
-            const name = (m.sender_name || "").replace(/'/g, "");
-            return `
-                <div class="msg-conv-row" data-uid="${m.sender_id}" data-name="${name}"
-                     ontouchstart="msgLongPressStart(event, ${m.sender_id}, '${name}')"
-                     ontouchend="msgLongPressEnd()" ontouchmove="msgLongPressEnd()"
-                     onmousedown="msgLongPressStart(event, ${m.sender_id}, '${name}')"
-                     onmouseup="msgLongPressEnd()" onmouseleave="msgLongPressEnd()"
-                     onclick="if(!window._msgLongPressed){goBackNav(); openChat(${m.sender_id}, '${name}');} window._msgLongPressed=false;">
-                    <div class="msg-conv-avatar">${m.sender_avatar ? `<img src="${m.sender_avatar}">` : (m.sender_name || "?").charAt(0)}</div>
-                    <div class="msg-conv-meta">
-                        <div class="msg-conv-name">${m.sender_name || m.sender_username}</div>
-                        <div class="msg-conv-preview">${renderRealTokens((m.body || "[Foto]").slice(0, 60))}</div>
-                    </div>
-                    <span class="msg-conv-time">Reciente</span>
-                </div>`;
-        }
-
-        let _msgLPTimer = null;
-        function msgLongPressStart(e, userId, name) {
-            window._msgLongPressed = false; clearTimeout(_msgLPTimer);
-            _msgLPTimer = setTimeout(async () => {
-                window._msgLongPressed = true;
-                if (confirm("¿Eliminar esta conversación? Se borrarán todos los mensajes.")) {
-                    deletedConvPeerIds.add(userId);
-                    if (activeChatUserId === userId) { lastRenderedChatMsgs = []; document.getElementById("chat-messages").innerHTML = ""; }
-                    await fetch(`/api/chat/${userId}/delete`, { method: "POST" });
-                    if (currentState && currentState.incoming_messages) {
-                        currentState.incoming_messages = currentState.incoming_messages.filter(m => m.sender_id !== userId);
-                    }
-                    openMessagesInbox(false); refreshState();
-                }
-            }, 600);
-        }
-        function msgLongPressEnd() { clearTimeout(_msgLPTimer); }
-
-        function openMessagesInbox(pushHistory = true) {
+        function openUserProfile(userId) {
             if (!currentState) return;
-            const seenMsg = JSON.parse(localStorage.getItem("busco_seen_msg") || "[]");
-            const allMsgIds = (currentState.incoming_messages || []).map(m => m.id);
-            localStorage.setItem("busco_seen_msg", JSON.stringify([...new Set([...seenMsg, ...allMsgIds])]));
-            const bMsg = document.getElementById("bubble-messages");
-            bMsg.innerText = "0"; bMsg.classList.remove("show"); lastMsgCount = 0;
-
-            const bySender = new Map();
-            (currentState.incoming_messages || []).forEach(m => {
-                if (deletedConvPeerIds.has(m.sender_id)) return;
-                if (!bySender.has(m.sender_id)) bySender.set(m.sender_id, m);
-            });
-            const list = document.getElementById("messages-inbox-list");
-            const arr = [...bySender.values()];
-            list.innerHTML = arr.length ? arr.map(buildMsgConvRow).join("") : `<div style="padding:24px; text-align:center; color:var(--text-muted); font-size:0.86rem;">No tienes mensajes nuevos. Toca el lápiz arriba para iniciar uno.</div>`;
-            const inbox = document.getElementById("messages-inbox");
-            if (!inbox.classList.contains("open")) { inbox.classList.add("open"); if (pushHistory) pushNavState("modal:inbox"); }
-        }
-
-        function filterMsgInbox() {
-            const q = (document.getElementById("msg-search-input").value || "").trim().toLowerCase();
-            document.querySelectorAll("#messages-inbox-list .msg-conv-row").forEach(row => {
-                row.style.display = row.innerText.toLowerCase().includes(q) ? "flex" : "none";
-            });
-        }
-
-        function openNewMessagePicker() {
-            const titleEl = document.getElementById("tray-title");
-            const bodyEl = document.getElementById("tray-body");
-            titleEl.innerText = "Nuevo mensaje";
-            const users = (currentState && currentState.other_users) || [];
-            bodyEl.innerHTML = users.length ? users.map(u => `
-                <div class="comment-item" style="display:flex; justify-content:space-between; align-items:center; gap:8px; cursor:pointer;" onclick="goBackNav(); openChat(${u.id}, '${(u.full_name || "").replace(/'/g, "")}')">
-                    <div style="display:flex; align-items:center; gap:10px; min-width:0;">
-                        <div class="avatar-img" style="width:36px;height:36px;font-size:0.85rem;">${u.avatar ? `<img src="${u.avatar}" style="width:100%;height:100%;border-radius:50%;object-fit:cover;">` : (u.full_name || "?").charAt(0)}</div>
-                        <div style="min-width:0;">
-                            <div style="font-weight:700; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${u.full_name}</div>
-                            <div style="font-size:0.74rem; color:#ffd700;">@${u.username}</div>
-                        </div>
-                    </div>
-                    <span class="gold-btn" style="padding:5px 10px; font-size:0.72rem;">Chatear</span>
-                </div>
-            `).join("") : `<div style="font-size:0.8rem; color:var(--text-muted);">No hay otros usuarios disponibles.</div>`;
-            document.getElementById("tray-modal").style.display = "flex";
-            pushNavState("modal:tray");
-        }
-
-        function openUserProfile(userId, tab = "posts") {
-            activeProfileUserId = userId; activeProfileTab = tab;
-            renderUserProfileContent(userId, tab);
+            if (currentUser && Number(userId) === Number(currentUser.id)) {
+                const tabs = document.querySelectorAll(".nav-tab");
+                switchTab("profile", tabs[2] || null); return;
+            }
+            activeProfileUserId = userId; activeProfileTab = "posts";
+            renderUserProfileContent(userId, "posts");
             document.getElementById("user-profile-modal").style.display = "flex";
             pushNavState("modal:user-profile");
         }
 
-        function renderUserProfileContent(userId, tab) {
-            activeProfileTab = tab;
-            const body = document.getElementById("user-profile-body");
-            if (!currentState) return;
-            const u = currentUser && currentUser.id === userId ? currentUser : (currentState.other_users || []).find(x => x.id === userId);
-            if (!u) return;
+        function switchUserProfileTab(tab) { activeProfileTab = tab; if (activeProfileUserId) renderUserProfileContent(activeProfileUserId, tab); }
 
+        function renderUserProfileContent(userId, tab) {
+            const u = (currentState.other_users || []).find(x => x.id === userId);
+            const container = document.getElementById("user-profile-body");
+            if (!u) { container.innerHTML = `<div class="card-box" style="padding:20px; text-align:center;">Usuario no encontrado.</div>`; return; }
+            const isAdmin = currentUser && currentUser.role === "Administrador";
             const userPosts = (currentState.posts || []).filter(p => p.user_id === userId);
             const userReplies = (currentState.replies_by_user && currentState.replies_by_user[userId]) || [];
-            const userLikes = (currentState.posts || []).filter(p => p.my_reaction && currentUser && currentUser.id === userId);
+            const avatarHtml = u.avatar ? `<img src="${u.avatar}">` : (u.full_name || "?").charAt(0).toUpperCase();
+            const coverHtml = u.cover ? `<img src="${u.cover}" class="up-cover">` : `<div class="up-cover"></div>`;
+            let friendBtnHtml = `<button type="button" class="up-btn primary" onclick="sendFriendReq(${u.id})">Seguir</button>`;
+            if (u.friend_status === "sent") friendBtnHtml = `<button type="button" class="up-btn">Solicitado</button>`;
+            else if (u.friend_status === "friends") friendBtnHtml = `<button type="button" class="up-btn" style="border-color:#22c55e;color:#86efac;">Siguiendo</button>`;
+            else if (u.friend_status === "incoming") friendBtnHtml = `<button type="button" class="up-btn primary" onclick="acceptFriendReq(${u.request_id})">Aceptar</button>`;
 
-            let tabHtml = "";
+            const adminRoleControls = isAdmin ? `
+                <div style="margin-top:10px; padding:10px; border-radius:12px; background:var(--surface-soft); display:flex; flex-wrap:wrap; gap:6px; align-items:center;">
+                    <span style="font-size:0.74rem; color:#ffd700; font-weight:700;">Rango:</span>
+                    <button type="button" class="react-chip" onclick="setRole(${u.id}, 'Colaborador')">Colaborador</button>
+                    <button type="button" class="react-chip" onclick="setRole(${u.id}, 'Usuario')">Quitar rango</button>
+                </div>` : "";
+
+            let tabContentHtml = "";
             if (tab === "posts") {
-                tabHtml = userPosts.length ? userPosts.map(p => `<div class="card-box" style="margin:10px 0;"><div style="font-size:0.86rem;">${renderRealTokens(p.content || "[Foto]")}</div>${p.image_thumb ? `<img src="${p.image_thumb}" style="width:100%;max-height:180px;object-fit:cover;border-radius:10px;margin-top:8px;">` : ""}</div>`).join("") : `<div style="padding:18px;text-align:center;color:#9ca3af;font-size:0.84rem;">No hay publicaciones aún.</div>`;
+                tabContentHtml = userPosts.length ? userPosts.map(p => `
+                    <div style="padding:12px 14px; border-bottom:1px solid rgba(255,255,255,0.07);">
+                        <div style="font-size:0.88rem; margin-bottom:6px;">${renderRealTokens(p.content || "")}</div>
+                        ${p.image_thumb ? `<div class="media-preview-box" style="display:block;height:165px;"><img src="${p.image_thumb}" class="${p.image_fit === 'cover' ? 'fit-cover' : 'fit-contain'}"></div>` : ""}
+                        <div style="font-size:0.74rem; color:#9ca3af;">${p.views_count || 0} vistas • ${Object.values(p.reactions || {}).reduce((a, b) => a + b, 0)} reacciones</div>
+                    </div>`).join("") : `<div style="padding:24px; text-align:center; color:#9ca3af; font-size:0.85rem;">Sin publicaciones aún.</div>`;
             } else if (tab === "replies") {
-                tabHtml = userReplies.length ? userReplies.map(r => `<div class="comment-item" style="margin:8px 0;"><div style="font-size:0.74rem;color:#9ca3af;">Respondió en post de @${r.post_author}:</div><div style="margin-top:3px;">${renderRealTokens(r.body)}</div></div>`).join("") : `<div style="padding:18px;text-align:center;color:#9ca3af;font-size:0.84rem;">No hay respuestas aún.</div>`;
+                tabContentHtml = userReplies.length ? userReplies.map(r => `
+                    <div style="padding:12px 14px; border-bottom:1px solid rgba(255,255,255,0.07);">
+                        <div style="font-size:0.74rem; color:#9ca3af; margin-bottom:4px;">Respondió a @${r.post_author}</div>
+                        <div style="font-size:0.86rem;">${renderRealTokens(r.body)}</div>
+                    </div>`).join("") : `<div style="padding:24px; text-align:center; color:#9ca3af; font-size:0.85rem;">Sin respuestas aún.</div>`;
             } else {
-                tabHtml = userLikes.length ? userLikes.map(p => `<div class="card-box" style="margin:10px 0;"><div style="font-size:0.86rem;">@${p.username}: ${renderRealTokens(p.content || "[Foto]")}</div></div>`).join("") : `<div style="padding:18px;text-align:center;color:#9ca3af;font-size:0.84rem;">Sin me gusta registrados aquí.</div>`;
+                const mediaPosts = userPosts.filter(p => p.image_thumb);
+                tabContentHtml = mediaPosts.length ? `<div style="display:grid; grid-template-columns:repeat(2, 1fr); gap:8px; padding:12px;">${mediaPosts.map(p => `<img src="${p.image_thumb}" class="${p.image_fit === 'cover' ? 'fit-cover' : 'fit-contain'}" style="width:100%; height:120px; border-radius:10px;">`).join("")}</div>`
+                    : `<div style="padding:24px; text-align:center; color:#9ca3af; font-size:0.85rem;">Sin archivos multimedia.</div>`;
             }
 
-            const isMe = currentUser && currentUser.id === userId;
-            const actionButtons = isMe ? "" : `
-                <div class="up-actions">
-                    <button type="button" class="up-btn" onclick="goBackNav(); openChat(${u.id}, '${(u.full_name || "").replace(/'/g, "")}')">Mensaje</button>
-                    <button type="button" class="up-btn primary" onclick="sendFriendReq(${u.id})">${u.friend_status === "friends" ? "Amigos" : (u.friend_status === "sent" ? "Enviada" : "+ Amigo")}</button>
-                </div>`;
-
-            body.innerHTML = `
-                <div class="card-box" style="padding:0;overflow:hidden;max-height:88vh;overflow-y:auto;">
-                    ${u.cover ? `<img class="up-cover" src="${u.cover}">` : `<div class="up-cover"></div>`}
+            container.innerHTML = `
+                <div class="card-box" style="padding:0; overflow:hidden; max-height:88vh; overflow-y:auto;">
+                    ${coverHtml}
                     <div class="up-avatar-row">
-                        <div class="up-avatar">${u.avatar ? `<img src="${u.avatar}">` : (u.full_name || "?").charAt(0)}</div>
-                        ${actionButtons}
+                        <div class="up-avatar">${avatarHtml}</div>
+                        <div class="up-actions">
+                            ${friendBtnHtml}
+                            <button type="button" class="up-btn" onclick="goBackNav(); openChat(${u.id}, '${(u.full_name || "").replace(/'/g, "")}');">Mensaje</button>
+                        </div>
                     </div>
                     <div class="up-info">
                         <div class="up-name">${u.full_name}${renderBadges(u.role)}</div>
                         <div class="up-handle">@${u.username}</div>
-                        <div class="up-meta"><span>${u.province || ""}, ${u.municipality || ""}</span><span>Se unió el ${u.joined_at || "28 nov. 2026"}</span></div>
-                        <div class="up-tabs">
-                            <div class="up-tab ${tab === "posts" ? "active" : ""}" onclick="renderUserProfileContent(${userId}, 'posts')">Publicaciones</div>
-                            <div class="up-tab ${tab === "replies" ? "active" : ""}" onclick="renderUserProfileContent(${userId}, 'replies')">Respuestas</div>
-                            <div class="up-tab ${tab === "likes" ? "active" : ""}" onclick="renderUserProfileContent(${userId}, 'likes')">Me gusta</div>
+                        ${renderRoleTag(u.role)}
+                        <div class="up-meta" style="margin-top:8px;">
+                            <span>${u.province || ""}${u.municipality ? ", " + u.municipality : ""}</span>
+                            <span>Se unió el ${u.joined_at || "28 nov. 2026"}</span>
                         </div>
-                        <div style="padding:0 12px;">${tabHtml}</div>
+                        ${adminRoleControls}
                     </div>
+                    <div class="up-tabs">
+                        <div class="up-tab ${tab === 'posts' ? 'active' : ''}" onclick="switchUserProfileTab('posts')">Publicaciones</div>
+                        <div class="up-tab ${tab === 'replies' ? 'active' : ''}" onclick="switchUserProfileTab('replies')">Respuestas</div>
+                        <div class="up-tab ${tab === 'media' ? 'active' : ''}" onclick="switchUserProfileTab('media')">Multimedia</div>
+                    </div>
+                    <div>${tabContentHtml}</div>
                 </div>`;
+        }
+
+        function renderAdminPanel(data) {
+            const repBox = document.getElementById("adminReportsList");
+            const reports = data.reports || [];
+            repBox.innerHTML = reports.length ? reports.map(r => `
+                <div class="comment-item" style="margin-bottom:10px;">
+                    <div style="display:flex; justify-content:space-between; align-items:center;">
+                        <span style="font-weight:700; color:#ff5e7e;">Reporte #${r.id} (${r.status})</span>
+                        <span style="font-size:0.72rem; color:var(--text-muted);">Por @${r.reporter_username}</span>
+                    </div>
+                    <div style="font-size:0.8rem; margin:4px 0;"><b>Motivo:</b> ${r.reason}</div>
+                    <div style="font-size:0.8rem; color:#ffd700;"><b>Autor del post:</b> @${r.author_username}</div>
+                    <div style="font-size:0.8rem; margin:4px 0;">${r.post_content || "(Publicación con imagen)"}</div>
+                    <div style="display:flex; gap:6px; flex-wrap:wrap; margin-top:6px;">
+                        <button type="button" class="react-chip" style="border-color:#ef4444; color:#fca5a5;" onclick="adminDeletePost(${r.post_id})">Borrar Post</button>
+                        <button type="button" class="react-chip" style="border-color:#f59e0b; color:#fde047;" onclick="adminUserAction(${r.author_id}, 'kick')">Expulsar</button>
+                        <button type="button" class="react-chip" style="border-color:#dc2626; color:#fca5a5;" onclick="adminUserAction(${r.author_id}, 'ban')">Banear</button>
+                        <button type="button" class="react-chip" onclick="resolveReport(${r.id})">Marcar Revisado</button>
+                    </div>
+                </div>`).join("") : `<div style="font-size:0.8rem; color:var(--text-muted);">No hay reportes pendientes.</div>`;
+
+            const uBox = document.getElementById("adminUsersList");
+            const others = (data.other_users || []).filter(u => u.role !== "Administrador");
+            uBox.innerHTML = others.length ? others.map(u => `
+                <div class="comment-item" style="margin-bottom:8px;">
+                    <div style="display:flex; justify-content:space-between; align-items:center;">
+                        <div><b>${u.full_name}</b> <span style="color:#ffd700;">@${u.username}</span> ${u.banned ? '<span style="color:#ef4444;font-weight:700;">[BANEADO]</span>' : ''}</div>
+                        <span style="font-size:0.74rem; color:var(--text-muted);">${u.role}</span>
+                    </div>
+                    <div style="display:flex; gap:6px; flex-wrap:wrap; margin-top:6px;">
+                        <button type="button" class="react-chip" onclick="setRole(${u.id}, 'Colaborador')">Hacer Colaborador</button>
+                        <button type="button" class="react-chip" onclick="setRole(${u.id}, 'Usuario')">Hacer Usuario</button>
+                        <button type="button" class="react-chip" style="border-color:#f59e0b; color:#fde047;" onclick="adminUserAction(${u.id}, 'kick')">Expulsar</button>
+                        ${u.banned ? `<button type="button" class="react-chip" style="border-color:#22c55e; color:#86efac;" onclick="adminUserAction(${u.id}, 'unban')">Desbanear</button>` : `<button type="button" class="react-chip" style="border-color:#dc2626; color:#fca5a5;" onclick="adminUserAction(${u.id}, 'ban')">Banear</button>`}
+                        <button type="button" class="react-chip" style="border-color:#ef4444; color:#fca5a5;" onclick="adminUserAction(${u.id}, 'delete')">Eliminar Cuenta</button>
+                    </div>
+                </div>`).join("") : `<div style="font-size:0.8rem; color:var(--text-muted);">No hay otros usuarios para moderar.</div>`;
+
+            const pBox = document.getElementById("adminPostsList");
+            const posts = data.posts || [];
+            pBox.innerHTML = posts.map(p => `
+                <div class="comment-item" style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
+                    <div style="min-width:0;">
+                        <div style="font-weight:700; color:#ffd700;">@${p.username}</div>
+                        <div style="font-size:0.78rem; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${p.content || "(Imagen)"}</div>
+                    </div>
+                    <button type="button" class="react-chip" style="border-color:#ef4444; color:#fca5a5;" onclick="adminDeletePost(${p.id})">Borrar</button>
+                </div>`).join("");
+        }
+
+        async function setRole(userId, role) {
+            await fetch(`/api/users/${userId}/role`, { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({role}) });
+            refreshState();
+        }
+        async function adminUserAction(targetId, action) {
+            if (action === "delete" && !confirm("¿Eliminar permanentemente esta cuenta y sus datos?")) return;
+            await fetch("/api/admin/user_action", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({target_id: targetId, action}) });
+            refreshState();
+        }
+        async function adminDeletePost(postId) {
+            await fetch(`/api/admin/post/${postId}`, { method: "DELETE" });
+            refreshState();
+        }
+        async function resolveReport(reportId) {
+            await fetch(`/api/admin/reports/${reportId}/resolve`, { method: "POST" });
+            refreshState();
+        }
+
+        function openSearchModal() {
+            document.getElementById("search-modal").style.display = "flex";
+            pushNavState("modal:search");
+            runSearchFilter();
+        }
+        function runSearchFilter() {
+            if (!currentState) return;
+            const filter = document.getElementById("search-filter").value;
+            const q = document.getElementById("search-query").value.trim().toLowerCase();
+            const out = document.getElementById("search-results");
+            let html = "";
+
+            if (filter === "all" || filter === "users") {
+                const matchedUsers = (currentState.other_users || []).filter(u => !q || u.full_name.toLowerCase().includes(q) || u.username.toLowerCase().includes(q) || (u.province || "").toLowerCase().includes(q));
+                if (matchedUsers.length) {
+                    html += `<div style="font-size:0.75rem; color:#ffd700; font-weight:700; margin-bottom:6px;">Usuarios</div>`;
+                    html += matchedUsers.map(u => `
+                        <div class="comment-item" style="display:flex; justify-content:space-between; align-items:center;">
+                            <div style="cursor:pointer;" onclick="goBackNav(); openUserProfile(${u.id});"><b>${u.full_name}</b> <span style="color:#ffd700;">@${u.username}</span></div>
+                            <button type="button" class="gold-btn" style="padding:4px 10px;" onclick="goBackNav(); openChat(${u.id}, '${u.full_name.replace(/'/g, "")}');">Chat</button>
+                        </div>`).join("");
+                }
+            }
+            if (filter === "all" || filter === "posts") {
+                const matchedPosts = (currentState.posts || []).filter(p => !q || (p.content || "").toLowerCase().includes(q) || p.username.toLowerCase().includes(q));
+                if (matchedPosts.length) {
+                    html += `<div style="font-size:0.75rem; color:#ffd700; font-weight:700; margin:8px 0 6px;">Publicaciones</div>`;
+                    html += matchedPosts.map(p => `
+                        <div class="comment-item" style="cursor:pointer;" onclick="goBackNav(); focusPost(${p.id});">
+                            <div style="font-weight:700; color:#ffd700;">@${p.username}</div>
+                            <div>${renderRealTokens(p.content || "(Publicación con foto)")}</div>
+                        </div>`).join("");
+                }
+            }
+            out.innerHTML = html || `<div style="color:var(--text-muted); font-size:0.82rem; text-align:center;">Sin resultados.</div>`;
+        }
+        function focusPost(postId) {
+            const tabs = document.querySelectorAll(".nav-tab");
+            switchTab("feed", tabs[0]);
+            setTimeout(() => { const el = document.getElementById(`post-${postId}`); if (el) el.scrollIntoView({behavior: "smooth", block: "center"}); }, 120);
         }
 
         async function openNotifInbox() {
             if (!currentState) return;
-            await fetch("/api/notifications/mark_read", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({kind: "mentions"}) });
-            const seenReact = JSON.parse(localStorage.getItem("busco_seen_react") || "[]");
-            const allReactIds = (currentState.received_reactions || []).map(r => r.id);
-            localStorage.setItem("busco_seen_react", JSON.stringify([...new Set([...seenReact, ...allReactIds])]));
+            const reactIds = (currentState.received_reactions || []).map(r => r.id);
+            localStorage.setItem("busco_seen_react", JSON.stringify(reactIds));
+            const mentionNotifs = currentState.mention_notifs || [];
+            if (mentionNotifs.some(n => !n.is_read)) {
+                await fetch("/api/notifications/mark_read", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({kind: "mentions"}) });
+            }
             const bReact = document.getElementById("bubble-reactions");
             bReact.innerText = "0"; bReact.classList.remove("show");
 
             const titleEl = document.getElementById("tray-title");
             const bodyEl = document.getElementById("tray-body");
             titleEl.innerText = "Notificaciones";
-            const mentions = currentState.mention_notifs || [];
-            const reacts = currentState.received_reactions || [];
+            const rList = currentState.received_reactions || [];
+            let html = "";
+            if (mentionNotifs.length) {
+                html += `<div style="font-size:0.74rem; color:#38bdf8; font-weight:700; margin-bottom:6px;">Menciones en comentarios</div>`;
+                html += mentionNotifs.map(n => `
+                    <div class="comment-item" style="cursor:pointer; ${!n.is_read ? 'border-left:3px solid #38bdf8;' : ''}" onclick="goBackNav(); focusPost(${n.post_id});">
+                        <span style="color:#ffd700; font-weight:700;">@${n.actor_username}</span> te mencionó: "${renderRealTokens(n.body)}"
+                    </div>`).join("");
+            }
+            if (rList.length) {
+                html += `<div style="font-size:0.74rem; color:#ffd700; font-weight:700; margin:8px 0 6px;">Reacciones a tus publicaciones</div>`;
+                html += rList.map(r => {
+                    const rxObj = FB_REACTIONS[r.reaction] || FB_REACTIONS.like;
+                    return `<div class="comment-item" style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                        <span style="color:#ffd700; font-weight:700;">@${r.actor_username}</span> reaccionó con
+                        <span class="fb-react-emoji">${rxObj.svg}</span>
+                        <b>${rxObj.label}</b> a "${(r.post_preview || "").slice(0, 45)}"
+                    </div>`;
+                }).join("");
+            }
+            bodyEl.innerHTML = html || `<div style="color:var(--text-muted); font-size:0.82rem;">Aún no tienes notificaciones.</div>`;
+            document.getElementById("tray-modal").style.display = "flex";
+            pushNavState("modal:tray");
+            refreshState();
+        }
 
-            const mentionHtml = mentions.map(n => `
-                <div class="comment-item" style="cursor:pointer; border-left:3px solid #38bdf8;" onclick="goBackNav(); jumpToPost(${n.post_id});">
-                    <b>@${n.actor_username}</b> te mencionó en un comentario: "${renderRealTokens(n.body)}"
-                </div>`).join("");
-            const reactHtml = reacts.map(r => {
-                const em = REAL_EMOJIS[r.reaction] || REAL_EMOJIS.love;
-                return `<div class="comment-item" style="cursor:pointer;" onclick="goBackNav(); jumpToPost(${r.post_id});"><b>@${r.actor_username}</b> reaccionó con <span class="ico-svg" style="width:14px;height:14px;vertical-align:middle;">${em.svg}</span> a tu post: "${renderRealTokens((r.post_preview || "").slice(0, 45))}"</div>`;
+        function openMessagesInbox() {
+            if (!currentState) return;
+            const filteredIncoming = (currentState.incoming_messages || []).filter(m => !deletedConvPeerIds.has(m.sender_id));
+            const msgIds = filteredIncoming.map(m => m.id);
+            localStorage.setItem("busco_seen_msg", JSON.stringify(msgIds));
+            const bMsg = document.getElementById("bubble-messages");
+            bMsg.innerText = "0"; bMsg.classList.remove("show");
+            lastMsgCount = 0;
+
+            document.getElementById("msg-search-input").value = "";
+            renderMessagesInboxList(filteredIncoming, "");
+            document.getElementById("messages-inbox").classList.add("open");
+            pushNavState("modal:inbox");
+        }
+        function closeMessagesInbox() { document.getElementById("messages-inbox").classList.remove("open"); }
+        function filterMsgInbox() {
+            if (!currentState) return;
+            const q = document.getElementById("msg-search-input").value.trim().toLowerCase();
+            const filteredIncoming = (currentState.incoming_messages || []).filter(m => !deletedConvPeerIds.has(m.sender_id));
+            renderMessagesInboxList(filteredIncoming, q);
+        }
+        function renderMessagesInboxList(msgs, query) {
+            const listEl = document.getElementById("messages-inbox-list");
+            const byPeer = new Map();
+            (msgs || []).forEach(m => { if (!byPeer.has(m.sender_id)) byPeer.set(m.sender_id, m); });
+            const items = Array.from(byPeer.values()).filter(m => {
+                if (!query) return true;
+                return (m.sender_name || "").toLowerCase().includes(query) || (m.sender_username || "").toLowerCase().includes(query) || (m.body || "").toLowerCase().includes(query);
+            });
+            if (!items.length) {
+                listEl.innerHTML = `<div style="padding:36px 20px; text-align:center; color:#9ca3af; font-size:0.88rem;">No tienes mensajes privados aún.<br><span style="font-size:0.76rem;">Toca el ícono de redactar arriba para iniciar un chat.</span></div>`;
+                return;
+            }
+            listEl.innerHTML = items.map(m => {
+                const avHtml = m.sender_avatar ? `<img src="${m.sender_avatar}">` : (m.sender_name || "?").charAt(0).toUpperCase();
+                const preview = m.body ? m.body : (m.image_thumb ? "Imagen adjunta" : "Mensaje");
+                const timeStr = m.created_at ? String(m.created_at).slice(11, 16) : "";
+                return `
+                <div class="msg-conv-row" onclick="closeMessagesInbox(); openChat(${m.sender_id}, '${(m.sender_name || m.sender_username || "").replace(/'/g, "")}');">
+                    <div class="msg-conv-avatar">${avHtml}</div>
+                    <div class="msg-conv-meta">
+                        <div class="msg-conv-name"><span>${m.sender_name || m.sender_username}</span></div>
+                        <div class="msg-conv-preview">${renderRealTokens(preview)}</div>
+                    </div>
+                    <div class="msg-conv-time">${timeStr}</div>
+                </div>`;
             }).join("");
-
-            bodyEl.innerHTML = (mentionHtml + reactHtml) || `<div style="font-size:0.8rem; color:var(--text-muted);">Aún no tienes notificaciones nuevas.</div>`;
+        }
+        function openNewMessagePicker() {
+            if (!currentState) return;
+            const titleEl = document.getElementById("tray-title");
+            const bodyEl = document.getElementById("tray-body");
+            titleEl.innerText = "Nuevo mensaje";
+            const users = currentState.other_users || [];
+            bodyEl.innerHTML = users.length ? users.map(u => `
+                <div class="comment-item" style="display:flex; align-items:center; gap:10px; cursor:pointer;" onclick="goBackNav(); closeMessagesInbox(); openChat(${u.id}, '${(u.full_name || "").replace(/'/g, "")}');">
+                    <div class="avatar-img" style="width:36px;height:36px;font-size:0.85rem;">${u.avatar ? `<img src="${u.avatar}" style="width:100%;height:100%;border-radius:50%;object-fit:cover;">` : (u.full_name || "?").charAt(0)}</div>
+                    <div><div style="font-weight:700;">${u.full_name}</div><div style="font-size:0.74rem; color:#ffd700;">@${u.username}</div></div>
+                </div>`).join("") : `<div style="font-size:0.8rem; color:var(--text-muted);">No hay otros usuarios registrados.</div>`;
             document.getElementById("tray-modal").style.display = "flex";
             pushNavState("modal:tray");
         }
 
-        function jumpToPost(postId) {
-            const tabs = document.querySelectorAll(".nav-tab");
-            switchTab("feed", tabs[0] || null);
-            setTimeout(() => {
-                const el = document.getElementById(`post-${postId}`);
-                if (el) {
-                    el.scrollIntoView({ behavior: "smooth", block: "center" });
-                    el.style.boxShadow = "0 0 0 2px #ffd700";
-                    setTimeout(() => { el.style.boxShadow = ""; }, 1800);
-                }
-            }, 120);
-        }
-
-        async function acceptFriendReq(reqId) {
-            await fetch("/api/friends/accept", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({request_id: reqId}) });
-            refreshState();
-        }
-
-        function openSearchModal() {
-            document.getElementById("search-query").value = "";
-            document.getElementById("search-results").innerHTML = `<div style="font-size:0.8rem; color:var(--text-muted);">Escribe para buscar usuarios o publicaciones.</div>`;
-            document.getElementById("search-modal").style.display = "flex";
-            pushNavState("modal:search");
-        }
-
-        function runSearchFilter() {
-            if (!currentState) return;
-            const q = document.getElementById("search-query").value.trim().toLowerCase();
-            const filter = document.getElementById("search-filter").value;
-            const box = document.getElementById("search-results");
-            if (!q) { box.innerHTML = `<div style="font-size:0.8rem; color:var(--text-muted);">Escribe para buscar...</div>`; return; }
-            let html = "";
-            if (filter === "all" || filter === "users") {
-                const uMatches = (currentState.other_users || []).filter(u => u.full_name.toLowerCase().includes(q) || u.username.toLowerCase().includes(q));
-                if (uMatches.length) {
-                    html += `<div style="font-size:0.74rem; color:#ffd700; margin-bottom:6px;">Usuarios</div>`;
-                    html += uMatches.map(u => `<div class="comment-item" style="display:flex; justify-content:space-between; align-items:center;"><div><b>${u.full_name}</b> <span style="color:#ffd700;">@${u.username}</span></div><button type="button" class="gold-btn" onclick="goBackNav(); openChat(${u.id}, '${u.full_name.replace(/'/g, "")}')">Chat</button></div>`).join("");
-                }
-            }
-            if (filter === "all" || filter === "posts") {
-                const pMatches = (currentState.posts || []).filter(p => (p.content || "").toLowerCase().includes(q) || p.username.toLowerCase().includes(q));
-                if (pMatches.length) {
-                    html += `<div style="font-size:0.74rem; color:#ffd700; margin:8px 0 6px;">Publicaciones</div>`;
-                    html += pMatches.map(p => `<div class="comment-item"><b>@${p.username}:</b> ${renderRealTokens(p.content || "[Foto]")}</div>`).join("");
-                }
-            }
-            box.innerHTML = html || `<div style="font-size:0.8rem; color:var(--text-muted);">Sin resultados para "${q}".</div>`;
-        }
-
-        async function openChat(otherId, otherName) {
-            if (currentUser && otherId === currentUser.id) { alert("No puedes abrir un chat privado contigo mismo."); return; }
-            activeChatUserId = otherId; lastRenderedChatMsgs = [];
-            document.getElementById("chat-messages").innerHTML = "";
-            document.getElementById("chat-with-title").innerText = `Chat con ${otherName}`;
+        async function openChat(userId, name) {
+            activeChatUserId = userId;
+            deletedConvPeerIds.delete(Number(userId));
+            document.getElementById("chat-with-title").innerText = `Chat con ${name}`;
             document.getElementById("chat-modal").style.display = "flex";
             pushNavState("modal:chat");
-            await fetch(`/api/chat/${otherId}/open`, { method: "POST" });
+            try { await fetch(`/api/chat/${userId}/open`, { method: "POST" }); } catch (e) {}
             loadChatMessages();
         }
 
         async function closeChatForBoth() {
             if (!activeChatUserId) return;
-            await fetch(`/api/chat/${activeChatUserId}/close_both`, { method: "POST" });
-            goBackNav();
+            const peerId = activeChatUserId;
+            try { await fetch(`/api/chat/${peerId}/close_both`, { method: "POST" }); } catch (e) {}
+            deletedConvPeerIds.add(Number(peerId));
+            activeChatUserId = null; lastRenderedChatMsgs = [];
+            document.getElementById("chat-modal").style.display = "none";
+            refreshState();
         }
 
         function handleChatPhoto(e) {
             const file = e.target.files[0];
             if (!file) return;
-            createThumbnailDataUrl(file, 480, 0.7, (thumb) => { pendingChatThumb = thumb; sendChatMessage(); });
+            createThumbnailDataUrl(file, 480, 0.72, (thumb) => { pendingChatThumb = thumb; alert("Foto lista para enviar en el chat."); });
+        }
+
+        async function loadChatMessages() {
+            if (!activeChatUserId) return;
+            const res = await fetch(`/api/chat/${activeChatUserId}`);
+            const data = await res.json();
+            if (!data.ok) return;
+            if (data.closed_by_other) {
+                alert("El otro usuario cerró la conversación.");
+                const peerId = activeChatUserId;
+                deletedConvPeerIds.add(Number(peerId));
+                activeChatUserId = null; lastRenderedChatMsgs = [];
+                document.getElementById("chat-modal").style.display = "none";
+                refreshState(); return;
+            }
+            const msgs = data.messages || [];
+            if (JSON.stringify(msgs) === JSON.stringify(lastRenderedChatMsgs)) return;
+            lastRenderedChatMsgs = msgs;
+
+            const box = document.getElementById("chat-messages");
+            box.innerHTML = msgs.map(m => {
+                const mine = m.sender_id === currentUser.id;
+                const rxEntries = Object.entries(m.reactions || {}).filter(([, c]) => c > 0);
+                const rxBadges = rxEntries.map(([k, cnt]) => {
+                    const obj = FB_REACTIONS[k] || FB_REACTIONS.love;
+                    const isMineRx = m.my_reaction === k;
+                    return `<span class="chat-rx-float ${isMineRx ? 'fb-react-burst' : ''}" title="${obj.label}"><span class="fb-react-emoji" style="width:16px;height:16px;">${obj.svg}</span><b>${cnt}</b></span>`;
+                }).join("");
+
+                return `
+                <div style="display:flex; flex-direction:column; align-items:${mine ? 'flex-end' : 'flex-start'};">
+                    <div class="msg-bubble ${mine ? 'msg-mine' : 'msg-theirs'}">
+                        ${m.image_thumb ? `<img src="${m.image_thumb}" style="width:100%; max-height:170px; object-fit:contain; border-radius:10px; margin-bottom:4px;">` : ""}
+                        ${m.body ? `<div>${renderRealTokens(m.body)}</div>` : ""}
+                    </div>
+                    <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap; margin-top:2px;">
+                        ${rxBadges}
+                        <button type="button" data-rx-trigger="1" class="chat-msg-react-btn" onclick="openReactionPicker(this, 'message', ${m.id})" title="Reaccionar al mensaje">
+                            <span class="fb-react-emoji" style="width:15px;height:15px;">${FB_REACTIONS.love.svg}</span>
+                            <span>Reaccionar</span>
+                        </button>
+                    </div>
+                </div>`;
+            }).join("");
+            box.scrollTop = box.scrollHeight;
         }
 
         async function sendChatMessage() {
@@ -3766,133 +4075,79 @@ HTML_TEMPLATE = r"""
             const body = inp.value.trim();
             if (!body && !pendingChatThumb) return;
             await fetch(`/api/chat/${activeChatUserId}`, {
-                method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({ body, image_thumb: pendingChatThumb })
+                method: "POST", headers: {"Content-Type": "application/json"},
+                body: JSON.stringify({ body, image_thumb: pendingChatThumb })
             });
             inp.value = ""; pendingChatThumb = ""; document.getElementById("chat-photo-input").value = "";
-            loadChatMessages();
-        }
-
-        function renderChatBubble(m) {
-            const mine = m.sender_id === currentUser.id;
-            const rxEntries = Object.entries(m.reactions || {});
-            const rxBadges = rxEntries.map(([k, cnt]) => {
-                const em = REAL_EMOJIS[k] || REAL_EMOJIS.love;
-                return `<span class="chat-rx-float"><span class="ico-svg" style="width:13px;height:13px;">${em.svg}</span>${cnt > 1 ? `<b>${cnt}</b>` : ""}</span>`;
-            }).join(" ");
-            return `
-                <div class="msg-bubble ${mine ? 'msg-mine' : 'msg-theirs'}" id="msg-item-${m.id}" style="position:relative;">
-                    ${m.body ? `<div>${renderRealTokens(m.body)}</div>` : ""}
-                    ${m.image_thumb ? `<img src="${m.image_thumb}" style="max-width:190px; border-radius:10px; margin-top:4px; display:block;">` : ""}
-                    <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-top:4px;">
-                        <div style="display:flex;flex-wrap:wrap;gap:3px;">${rxBadges}</div>
-                        <button type="button" class="chat-msg-react-btn" onclick="reactToChatMsg(${m.id}, 'love')" title="Reaccionar">
-                            <span class="ico-svg" style="width:13px;height:13px;">${REAL_EMOJIS.love.svg}</span>
-                        </button>
-                    </div>
-                </div>`;
+            loadChatMessages(); refreshState();
         }
 
         async function reactToChatMsg(msgId, reaction) {
-            const el = document.getElementById(`msg-item-${msgId}`);
-            if (el) { el.classList.remove("react-pop"); void el.offsetWidth; el.classList.add("react-pop"); }
             await fetch(`/api/messages/${msgId}/react`, {
-                method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({reaction})
+                method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({ reaction })
             });
-            setTimeout(loadChatMessages, 180);
-        }
-
-        async function loadChatMessages() {
-            if (!activeChatUserId || !currentUser) return;
-            const targetPeer = activeChatUserId;
-            const res = await fetch(`/api/chat/${targetPeer}`);
-            const data = await res.json();
-            if (!data.ok || activeChatUserId !== targetPeer) return;
-            const box = document.getElementById("chat-messages");
-            const msgs = data.messages || [];
-            if (data.closed_by_other && msgs.length === 0) {
-                activeChatUserId = null; lastRenderedChatMsgs = []; goBackNav();
-                alert("La otra persona cerró el chat."); return;
-            }
-            const sig = JSON.stringify(msgs.map(x => [x.id, x.body, x.reactions]));
-            const prevSig = JSON.stringify(lastRenderedChatMsgs.map(x => [x.id, x.body, x.reactions]));
-            if (sig !== prevSig) {
-                lastRenderedChatMsgs = msgs;
-                box.innerHTML = msgs.map(renderChatBubble).join("");
-                box.scrollTop = box.scrollHeight;
-            }
+            lastRenderedChatMsgs = []; loadChatMessages();
         }
 
         function toggleDrawer(open) {
+            const wasOpen = document.getElementById("drawer-panel").classList.contains("open");
             document.getElementById("drawer-backdrop").style.display = open ? "block" : "none";
             document.getElementById("drawer-panel").classList.toggle("open", open);
-            if (open) pushNavState("drawer");
+            if (open && !wasOpen) pushNavState("drawer");
         }
+
+        function switchTab(tabName, el, recordHistory = true) {
+            document.querySelectorAll(".view-section").forEach(s => s.classList.remove("active"));
+            document.getElementById(`view-${tabName}`).classList.add("active");
+            document.querySelectorAll(".nav-tab").forEach(t => t.classList.remove("active"));
+            if (el) el.classList.add("active");
+            const extras = document.getElementById("home-top-extras");
+            if (extras) extras.classList.toggle("visible", tabName === "feed");
+            if (recordHistory) {
+                const entry = `tab:${tabName}`;
+                if (navStack[navStack.length - 1] !== entry) pushNavState(entry);
+            }
+        }
+
+        function goHomeFeed() {
+            closeTopOverlayOrDrawer();
+            const tabs = document.querySelectorAll(".nav-tab");
+            switchTab("feed", tabs[0] || null);
+            window.scrollTo({ top: 0, behavior: "smooth" });
+        }
+
         function switchTabFromDrawer(tabName) {
-            toggleDrawer(false);
+            document.getElementById("drawer-backdrop").style.display = "none";
+            document.getElementById("drawer-panel").classList.remove("open");
             const tabs = document.querySelectorAll(".nav-tab");
             const idx = tabName === "feed" ? 0 : (tabName === "users" ? 1 : (tabName === "profile" ? 2 : -1));
             switchTab(tabName, idx >= 0 ? tabs[idx] : null);
         }
-        function switchTab(tabName, tabEl, pushHistory = true) {
-            document.querySelectorAll(".view-section").forEach(s => s.classList.remove("active"));
-            const targetSec = document.getElementById(`view-${tabName}`);
-            if (targetSec) targetSec.classList.add("active");
-            document.querySelectorAll(".nav-tab").forEach(t => t.classList.remove("active"));
-            if (tabEl) tabEl.classList.add("active");
-            const extras = document.getElementById("home-top-extras");
-            if (extras) extras.classList.toggle("visible", tabName === "feed");
-            if (pushHistory) pushNavState("tab:" + tabName);
-        }
-        function togglePostOptions(e, postId) {
-            e.stopPropagation();
-            const menu = document.getElementById(`opts-${postId}`);
-            const btn = document.getElementById(`gear-${postId}`);
-            const wasOpen = menu && menu.classList.contains("show");
-            closeAllPostOptions();
-            if (!wasOpen && menu) { menu.classList.add("show"); if (btn) btn.classList.add("open"); }
-        }
-        function closeAllPostOptions() {
-            document.querySelectorAll(".post-options-menu.show").forEach(m => m.classList.remove("show"));
-            document.querySelectorAll(".gear-btn.open").forEach(b => b.classList.remove("open"));
-        }
-        document.addEventListener("click", () => closeAllPostOptions());
 
         (async function boot() {
-            const res = await fetch("/api/state");
-            const data = await res.json();
-            if (data.logged_in) enterApp();
+            try {
+                const res = await fetch("/api/state", { credentials: "same-origin", cache: "no-store" });
+                const data = await res.json();
+                if (data.logged_in) { enterApp(); return; }
+            } catch (e) {}
+            document.getElementById("auth-screen").style.display = "flex";
         })();
     </script>
 </body>
 </html>
 """
 
-
-def find_free_port(start_port=5000):
-    import socket
-    port = start_port
-    while port < 5100:
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            if s.connect_ex(("127.0.0.1", port)) != 0:
-                return port
-        port += 1
-    return start_port
-
-
 if __name__ == "__main__":
-    env_port = os.environ.get("PORT")
-    port = int(env_port) if env_port else find_free_port(5000)
-
-    if not env_port and os.environ.get("WERKZEUG_RUN_MAIN") != "true":
-        url = f"http://127.0.0.1:{port}"
-        print(f"\n🚀 Busco activo en: {url}\n")
-        try:
-            subprocess.Popen(["am", "start", "-a", "android.intent.action.VIEW", "-d", url],
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        except Exception:
-            try:
-                webbrowser.open(url)
-            except Exception:
-                pass
-
-    app.run(host="0.0.0.0", port=port, debug=False)
+    port = int(os.environ.get("PORT", 5000))
+    url = f"http://127.0.0.1:{port}"
+    print(f"Servidor Busco activo en: {url}")
+    if os.environ.get("OPEN_BROWSER", "0") == "1":
+        threading.Timer(1.2, lambda: webbrowser.open(url)).start()
+    try:
+        app.run(host="0.0.0.0", port=port, debug=False)
+    except OSError as e:
+        if e.errno == 98:
+            subprocess.run(["fuser", "-k", f"{port}/tcp"], stderr=subprocess.DEVNULL)
+            app.run(host="0.0.0.0", port=port, debug=False)
+        else:
+            raise
